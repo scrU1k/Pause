@@ -1,0 +1,72 @@
+[package]
+name = "pause"
+version = "0.1.0"
+edition = "2021"
+description = "Windows session snapshot — save and restore your entire desktop state"
+authors = []
+license = "TBD"
+
+[[bin]]
+name = "pause"
+path = "src/main.rs"
+
+[dependencies]
+# Windows API — Microsoft-maintained crate, tracks WinAPI 1:1
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Power",
+    "Win32_UI_Shell",
+    "Win32_System_Console",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_StationsAndDesktops",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Async runtime (needed for CDP WebSocket + window polling)
+tokio = { version = "1", features = ["full"] }
+
+# CDP WebSocket client — connects to 127.0.0.1 ONLY, never internet
+tokio-tungstenite = "0.24"
+futures-util = { version = "0.3", features = ["sink"] }
+
+# Error handling
+anyhow = "1"
+
+# Fallback data dir discovery
+dirs = "5"
+
+# System tray — lightweight, no egui needed for the menu itself
+tray-icon = "0.19"
+
+# Date/time for snapshot filenames
+chrono = { version = "0.4", features = ["serde"] }
+
+# Logging (file-based, no network)
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+
+# Config file (TOML, stored in %APPDATA%\Pause\config.toml)
+toml = "0.8"
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+
+[profile.release]
+opt-level = "z"      # minimize binary size
+lto = true
+codegen-units = 1
+strip = true
+
+[build-dependencies]
+# Embed app manifest (no internetClient capability declared)
+winres = "0.1"
