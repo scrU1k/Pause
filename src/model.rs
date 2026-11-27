@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 // Top-level snapshot
 // ─────────────────────────────────────────────────────────────
 
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     /// Semantic version of the snapshot format — bump when breaking changes land.
@@ -27,7 +29,7 @@ pub struct SessionSnapshot {
 impl SessionSnapshot {
     pub fn new(trigger: SnapshotTrigger) -> Self {
         Self {
-            schema_version: 1,
+            schema_version: CURRENT_SCHEMA_VERSION,
             captured_at: Local::now(),
             trigger,
             restore_status: RestoreStatus::NotRestored,

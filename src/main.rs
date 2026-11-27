@@ -1,11 +1,7 @@
 // main.rs — Pause entry point
 //
-// Pause is a Windows session snapshot app. It captures running apps, window
-// positions, virtual desktop layout, and browser tabs — then restores them
-// after a restart.
-//
-// PRIVACY: Pause never connects to the internet. All network calls go to
-// 127.0.0.1 (your own browser's DevTools port) only.
+// PRIVACY: Pause never connects to the internet. All network calls go strictly
+// to 127.0.0.1 (your own browser's DevTools port) only.
 
 mod config;
 mod failsafe;
@@ -21,48 +17,75 @@ use config::Config;
 use model::SnapshotTrigger;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tracing::info;
-use tray::{build_tray, resolve_command, TrayCommand};
+use tracing::{error, info, warn};
+use tray::{build_tray, rebuild_menu, resolve_command, TrayCommand};
 use tray_icon::menu::MenuEvent;
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+};
+
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_single_instance(name: windows::core::PCWSTR) -> Option<SingleInstanceGuard> {
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, name) else {
+            return None;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
 
 fn main() -> anyhow::Result<()> {
-    // ── Logging ───────────────────────────────────────────────────────────────
     let _log_guard = setup_logging();
     info!("Pause starting up — version {}", env!("CARGO_PKG_VERSION"));
 
-    // ── Tokio Runtime for background / async tasks ────────────────────────────
     let rt = tokio::runtime::Runtime::new()?;
     let handle = rt.handle().clone();
 
-    // ── CLI argument handling ──────────────────────────────────────────────────
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 {
         let cmd = args[1].to_ascii_lowercase();
         match cmd.as_str() {
             "snapshot" | "save" => {
-                rt.block_on(async {
+                let save_result: anyhow::Result<()> = rt.block_on(async {
                     println!("Pause: capturing snapshot...");
                     let cfg = Config::load();
-                    let snap = snapshot::capture_all(SnapshotTrigger::Manual).await;
-                    match store::save_snapshot(&snap, &cfg) {
-                        Ok(path) => {
-                            println!("Snapshot successfully saved!");
-                            println!("  File: {}", path.display());
-                            println!("  Windows captured: {}", snap.windows.len());
-                            println!("  Virtual desktops: {}", snap.virtual_desktops.len());
-                            for w in &snap.windows {
-                                let tabs_str = w
-                                    .browser_tabs
-                                    .as_ref()
-                                    .map(|t| format!(" ({} tabs)", t.len()))
-                                    .unwrap_or_default();
-                                println!("    - [{}] {}{}", w.desktop_id, w.title, tabs_str);
-                            }
-                        }
-                        Err(e) => eprintln!("Failed to save snapshot: {e}"),
+                    let snap =
+                        snapshot::capture_all_with_config(SnapshotTrigger::Manual, &cfg.browsers)
+                            .await;
+                    let path = store::save_snapshot(&snap, &cfg)?;
+                    println!("Snapshot successfully saved!");
+                    println!("  File: {}", path.display());
+                    println!("  Windows captured: {}", snap.windows.len());
+                    println!("  Virtual desktops: {}", snap.virtual_desktops.len());
+                    for w in &snap.windows {
+                        let tabs_str = w
+                            .browser_tabs
+                            .as_ref()
+                            .map(|t| format!(" ({} tabs)", t.len()))
+                            .unwrap_or_default();
+                        println!("    - [{}] {}{}", w.desktop_id, w.title, tabs_str);
                     }
+                    Ok(())
                 });
-                return Ok(());
+                return save_result;
             }
             "list" | "ls" => {
                 let sessions = store::list_sessions();
@@ -138,93 +161,111 @@ fn main() -> anyhow::Result<()> {
                 // proceed below to launch GUI
             }
             other => {
-                eprintln!("Unknown command: '{other}'. Run 'pause help' for usage.");
-                return Ok(());
+                anyhow::bail!("Unknown command: '{other}'. Run 'pause help' for usage.");
             }
         }
     }
 
-    // ── First-launch privacy notice (non-blocking) ───────────────────────────
-    let config = Arc::new(Mutex::new(Config::load()));
-    {
-        let mut cfg = config.lock().unwrap();
-        if !cfg.privacy_notice_shown {
-            cfg.privacy_notice_shown = true;
-            let _ = cfg.save();
-        }
-    }
+    let (loaded_cfg, cfg_warning) = Config::load_checked();
+    let config = Arc::new(Mutex::new(loaded_cfg));
 
-    // ── Failsafe check ────────────────────────────────────────────────────────
-    if let Some(path) = failsafe::check_incomplete_restore() {
-        let session_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown session");
-        info!("Incomplete restore detected: {session_name}");
-    }
+    // Check incomplete restores across all sessions and pass to GUI for recovery UI.
+    let incomplete_restores = failsafe::check_incomplete_restore();
 
-    // ── Shutdown / sleep trigger listener in background ─────────────────────
-    {
-        let cfg = config.lock().unwrap().clone();
-        let config_clone = Arc::clone(&config);
-        triggers::spawn_trigger_listener(cfg, move |trigger| {
-            let cfg = config_clone.lock().unwrap().clone();
-            tokio::spawn(async move {
-                info!("Auto-capture triggered: {:?}", trigger);
-                let snap = snapshot::capture_all(trigger).await;
-                match store::save_snapshot(&snap, &cfg) {
-                    Ok(path) => info!("Auto-snapshot saved: {}", path.display()),
-                    Err(e) => tracing::error!("Failed to save auto-snapshot: {e}"),
-                }
-            });
-        });
-    }
+    // Only spawn the shutdown/sleep trigger listener if the tray daemon isn't already holding it.
+    let _gui_trigger_guard = acquire_single_instance(w!("Local\\PauseSessionSnapshotTrigger"));
+    let trigger_handle = if _gui_trigger_guard.is_some() {
+        Some(triggers::spawn_trigger_listener(
+            Arc::clone(&config),
+            handle.clone(),
+            |trigger, cfg, rt_h| {
+                triggers::run_capture_bounded(trigger, cfg, rt_h);
+            },
+        ))
+    } else {
+        info!("Another Pause instance already owns the trigger listener");
+        None
+    };
 
-    // ── Launch GUI Dashboard (Default) ────────────────────────────────────────
     info!("Launching Pause Modern GUI Dashboard...");
-    gui::run_gui(handle).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let gui_res = gui::run_gui(handle, config, cfg_warning, incomplete_restores);
 
+    if let Some(th) = trigger_handle {
+        th.stop();
+    }
+
+    gui_res.map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }
 
 fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
+    let Some(_instance_guard) = acquire_single_instance(w!("Local\\PauseSessionSnapshotDaemon"))
+    else {
+        anyhow::bail!("Pause tray daemon is already running");
+    };
+
     let config = Arc::new(Mutex::new(Config::load()));
-    let cfg = config.lock().unwrap().clone();
-    let config_clone = Arc::clone(&config);
-    triggers::spawn_trigger_listener(cfg, move |trigger| {
-        let cfg = config_clone.lock().unwrap().clone();
-        tokio::spawn(async move {
-            info!("Auto-capture triggered: {:?}", trigger);
-            let snap = snapshot::capture_all(trigger).await;
-            match store::save_snapshot(&snap, &cfg) {
-                Ok(path) => info!("Auto-snapshot saved: {}", path.display()),
-                Err(e) => tracing::error!("Failed to save auto-snapshot: {e}"),
-            }
-        });
-    });
+    let (refresh_tx, refresh_rx) = std::sync::mpsc::channel::<()>();
+
+    let _trigger_guard = acquire_single_instance(w!("Local\\PauseSessionSnapshotTrigger"));
+    let refresh_tx_trig = refresh_tx.clone();
+    let trigger_handle = triggers::spawn_trigger_listener(
+        Arc::clone(&config),
+        rt.handle().clone(),
+        move |trigger, cfg, rt_h| {
+            triggers::run_capture_bounded(trigger, cfg, rt_h);
+            let _ = refresh_tx_trig.send(());
+        },
+    );
 
     let sessions = store::list_sessions();
-    let (_tray_icon, commands) = build_tray(&sessions)?;
+    let (tray_icon, mut commands) = build_tray(&sessions)?;
     info!("Tray icon created — Pause running in tray");
 
     let menu_channel = MenuEvent::receiver();
     loop {
+        // Pump Win32 messages on the tray thread so tray-icon mouse/menu events fire!
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        while refresh_rx.try_recv().is_ok() {
+            let updated = store::list_sessions();
+            match rebuild_menu(&tray_icon, &updated) {
+                Ok(new_cmds) => commands = new_cmds,
+                Err(e) => warn!("Failed to rebuild tray menu: {e}"),
+            }
+        }
+
         if let Ok(event) = menu_channel.try_recv() {
             let id = event.id.as_ref();
             if let Some(cmd) = resolve_command(id, &commands) {
                 match cmd {
-                    TrayCommand::OpenDashboard => {
-                        let exe = std::env::current_exe()?;
-                        let _ = std::process::Command::new(exe).arg("gui").spawn();
+                    TrayCommand::OpenDashboard | TrayCommand::OpenSettings => {
+                        if let Ok(exe) = std::env::current_exe() {
+                            if let Err(e) = std::process::Command::new(exe).arg("gui").spawn() {
+                                warn!("Failed to launch GUI: {e}");
+                            }
+                        }
                     }
                     TrayCommand::SaveNow => {
-                        let cfg = config.lock().unwrap().clone();
+                        let cfg = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let tx = refresh_tx.clone();
                         rt.spawn(async move {
                             info!("Manual snapshot requested");
-                            let snap = snapshot::capture_all(SnapshotTrigger::Manual).await;
+                            let snap = snapshot::capture_all_with_config(
+                                SnapshotTrigger::Manual,
+                                &cfg.browsers,
+                            )
+                            .await;
                             match store::save_snapshot(&snap, &cfg) {
                                 Ok(path) => {
                                     info!("Snapshot saved: {}", path.display());
+                                    let _ = tx.send(());
                                     tray::notify(
                                         "Pause",
                                         &format!(
@@ -235,7 +276,7 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
                                     );
                                 }
                                 Err(e) => {
-                                    tracing::error!("Save failed: {e}");
+                                    error!("Save failed: {e}");
                                     tray::notify("Pause — save failed", &e.to_string());
                                 }
                             }
@@ -244,44 +285,50 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
                     TrayCommand::RestoreSession(path) => {
                         rt.spawn(async move {
                             info!("Restore requested: {}", path.display());
-                            if let Ok((mut snap, session_path)) = store::load_session(&path) {
-                                let report =
-                                    restore::restore_session(&mut snap, &session_path).await;
-                                if report.failed.is_empty() {
-                                    tray::notify(
-                                        "Pause — restored",
-                                        &format!("All {} items restored", report.total),
-                                    );
-                                } else {
-                                    tray::notify(
-                                        "Pause — partial restore",
-                                        &format!(
-                                            "{}/{} restored. Failed: {}",
-                                            report.succeeded,
-                                            report.total,
-                                            report.failed.join(", ")
-                                        ),
-                                    );
+                            match store::load_session(&path) {
+                                Ok((mut snap, session_path)) => {
+                                    let report =
+                                        restore::restore_session(&mut snap, &session_path).await;
+                                    if report.failed.is_empty() {
+                                        tray::notify(
+                                            "Pause — restored",
+                                            &format!("All {} items restored", report.total),
+                                        );
+                                    } else {
+                                        tray::notify(
+                                            "Pause — partial restore",
+                                            &format!(
+                                                "{}/{} restored. Failed: {}",
+                                                report.succeeded,
+                                                report.total,
+                                                report.failed.join(", ")
+                                            ),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("Failed to load session {}: {e}", path.display());
+                                    tray::notify("Pause — restore failed", &e.to_string());
                                 }
                             }
                         });
                     }
-                    TrayCommand::OpenSettings => {
-                        let exe = std::env::current_exe()?;
-                        let _ = std::process::Command::new(exe).arg("gui").spawn();
-                    }
                     TrayCommand::Exit => {
                         info!("Exit requested — shutting down Pause");
-                        std::process::exit(0);
+                        break;
                     }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
+
+    trigger_handle.stop();
+    drop(tray_icon);
+    Ok(())
 }
 
-// ─── Logging setup ────────────────────────────────────────────────────────────
+// ─── Logging setup + retention ────────────────────────────────────────────────
 
 fn setup_logging() -> tracing_appender::non_blocking::WorkerGuard {
     use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -289,14 +336,36 @@ fn setup_logging() -> tracing_appender::non_blocking::WorkerGuard {
 
     let log_dir = config::data_dir().join("logs");
     std::fs::create_dir_all(&log_dir).ok();
+    prune_old_logs(&log_dir, 7);
 
     let file_appender = RollingFileAppender::new(Rotation::DAILY, &log_dir, "pause.log");
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     tracing_subscriber::registry()
-        .with(EnvFilter::new("pause=debug,info"))
+        .with(EnvFilter::new("pause=info,warn"))
         .with(fmt::layer().with_writer(non_blocking))
         .init();
 
     guard
+}
+
+fn prune_old_logs(log_dir: &std::path::Path, keep_files: usize) {
+    let Ok(entries) = std::fs::read_dir(log_dir) else {
+        return;
+    };
+    let mut logs: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("pause.log"))
+                .unwrap_or(false)
+        })
+        .collect();
+    logs.sort();
+    while logs.len() > keep_files {
+        let oldest = logs.remove(0);
+        let _ = std::fs::remove_file(oldest);
+    }
 }

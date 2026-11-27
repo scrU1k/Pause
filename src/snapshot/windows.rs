@@ -2,52 +2,82 @@
 // and collect their geometry, process info, and virtual desktop ID.
 
 use crate::model::{AppKind, WindowEntry, WindowPlacement, WindowRect};
-use std::ffi::OsString;
+use crate::snapshot::desktops::DesktopSession;
+use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::core::{s, w, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_APP, DWM_CLOAKED_INHERITED,
+};
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, EnumDesktopWindows, OpenDesktopW, OpenInputDesktop, DESKTOP_ACCESS_FLAGS,
+    DESKTOP_ENUMERATE, DESKTOP_READOBJECTS,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, GWL_EXSTYLE, SHOW_WINDOW_CMD, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    EnumWindows, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+    SHOW_WINDOW_CMD, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
 };
 
-use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, EnumDesktopWindows, OpenDesktopW, OpenInputDesktop, SetThreadDesktop,
-    DESKTOP_ACCESS_FLAGS, DESKTOP_ENUMERATE, DESKTOP_READOBJECTS,
-};
-use windows::core::w;
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct EnumContext<'a> {
+    entries: &'a mut Vec<WindowEntry>,
+    desktops: &'a DesktopSession,
+    self_pid: u32,
+}
 
 /// Entry point: returns all visible, non-trivial top-level windows.
 pub fn enumerate_windows() -> anyhow::Result<Vec<WindowEntry>> {
     let mut entries: Vec<WindowEntry> = Vec::new();
+    let desktops = DesktopSession::new();
+    let mut ctx = EnumContext {
+        entries: &mut entries,
+        desktops: &desktops,
+        self_pid: std::process::id(),
+    };
 
     unsafe {
-        windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::WIN32_ERROR(0));
-        let ptr = &mut entries as *mut Vec<WindowEntry>;
+        let ptr = &mut ctx as *mut EnumContext<'_>;
 
-        // Try to connect thread to the interactive input desktop (Default)
+        // Prefer EnumDesktopWindows on the interactive desktop without mutating
+        // the calling Tokio worker thread's desktop via SetThreadDesktop.
         let access = DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS.0 | DESKTOP_ENUMERATE.0);
         let hdesk = OpenInputDesktop(Default::default(), false, access)
             .or_else(|_| OpenDesktopW(w!("Default"), Default::default(), false, access.0));
 
         if let Ok(desk) = hdesk {
-            let _ = SetThreadDesktop(desk);
             let res = EnumDesktopWindows(desk, Some(enum_windows_callback), LPARAM(ptr as isize));
             let _ = CloseDesktop(desk);
-            if res.is_ok() || !entries.is_empty() {
+            if res.is_ok() || !ctx.entries.is_empty() {
                 return Ok(entries);
             }
         }
 
-        // Fallback to standard EnumWindows
         let res = EnumWindows(Some(enum_windows_callback), LPARAM(ptr as isize));
         if let Err(e) = res {
-            tracing::warn!("EnumWindows returned error: {e:?}, entries collected so far: {}", entries.len());
-            if entries.is_empty() {
+            tracing::warn!(
+                "EnumWindows returned error: {e:?}, entries collected: {}",
+                ctx.entries.len()
+            );
+            if ctx.entries.is_empty() {
                 return Err(e.into());
             }
         }
@@ -56,48 +86,92 @@ pub fn enumerate_windows() -> anyhow::Result<Vec<WindowEntry>> {
     Ok(entries)
 }
 
-unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> windows::Win32::Foundation::BOOL {
-    let entries = &mut *(lparam.0 as *mut Vec<WindowEntry>);
+unsafe extern "system" fn enum_windows_callback(
+    hwnd: HWND,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::BOOL {
+    let ctx = &mut *(lparam.0 as *mut EnumContext<'_>);
 
     // Skip invisible windows.
     if !IsWindowVisible(hwnd).as_bool() {
         return true.into();
     }
 
-    // Skip windows with WS_EX_TOOLWINDOW (tray popups, tooltips, etc.)
+    // Skip owned secondary windows (dialogs/popups) and tool windows.
+    if GetWindow(hwnd, GW_OWNER).is_ok() {
+        return true.into();
+    }
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if ex_style & (WS_EX_TOOLWINDOW.0 as isize) != 0 {
+        return true.into();
+    }
+
+    // Skip suspended UWP / inherited cloaked windows while keeping windows
+    // on other virtual desktops (`DWM_CLOAKED_SHELL`).
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && (cloaked & (DWM_CLOAKED_APP | DWM_CLOAKED_INHERITED)) != 0
+    {
         return true.into();
     }
 
     // Get window title — skip windows with empty titles.
     let mut title_buf = [0u16; 512];
     let title_len = GetWindowTextW(hwnd, &mut title_buf);
-    if title_len == 0 {
+    if title_len <= 0 {
         return true.into();
     }
     let title = OsString::from_wide(&title_buf[..title_len as usize])
         .to_string_lossy()
         .into_owned();
 
-    // Skip our own tray window.
-    if title.contains("Pause — session snapshot") {
+    // Get PID and skip our own process (GUI, tray, trigger windows).
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 || pid == ctx.self_pid {
         return true.into();
     }
 
-    // Get PID then exe path.
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
     let exe_path = get_exe_path(pid).unwrap_or_default();
     if exe_path.is_empty() {
         return true.into();
     }
 
-    tracing::info!("Found visible window: '{}' (exe: '{}', pid: {})", title, exe_path, pid);
+    // Window placement (normal / min / max).
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let has_placement = GetWindowPlacement(hwnd, &mut placement).is_ok();
+    let window_placement = if has_placement {
+        match SHOW_WINDOW_CMD(placement.showCmd as i32) {
+            SW_SHOWMINIMIZED => WindowPlacement::Minimized,
+            SW_SHOWMAXIMIZED => WindowPlacement::Maximized,
+            _ => WindowPlacement::Normal,
+        }
+    } else {
+        WindowPlacement::Normal
+    };
 
-    // Window rect.
+    // For minimized/maximized windows, use rcNormalPosition so we never record
+    // minimized (-32000, -32000) off-screen coordinates or resize-border overhangs.
     let mut rect = RECT::default();
-    let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
+    if window_placement == WindowPlacement::Normal || !has_placement {
+        let _ = GetWindowRect(hwnd, &mut rect);
+    } else {
+        rect = placement.rcNormalPosition;
+    }
+
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return true.into();
+    }
+
     let window_rect = WindowRect {
         left: rect.left,
         top: rect.top,
@@ -105,51 +179,46 @@ unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> w
         bottom: rect.bottom,
     };
 
-    // Window placement (normal / min / max).
-    let mut placement = WINDOWPLACEMENT {
-        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    let _ = GetWindowPlacement(hwnd, &mut placement);
-    let window_placement = match SHOW_WINDOW_CMD(placement.showCmd as i32) {
-        SW_SHOWMINIMIZED => WindowPlacement::Minimized,
-        SW_SHOWMAXIMIZED => WindowPlacement::Maximized,
-        _ => WindowPlacement::Normal,
-    };
+    tracing::debug!("Captured window (pid={pid}, exe='{}')", exe_path);
 
-    // Virtual desktop ID — handled separately in desktops.rs;
-    // we store a placeholder here and fill it in after enumeration.
-    let desktop_id = crate::snapshot::desktops::get_window_desktop_id(hwnd)
+    let desktop_id = ctx
+        .desktops
+        .get_window_desktop_id(hwnd)
         .unwrap_or_else(|_| "unknown".to_string());
 
-    // Cmdline args (best-effort — may be empty for elevated processes).
-    let cmdline_args = get_cmdline(pid).unwrap_or_default();
+    // Fast in-memory PEB read for cmdline & working_dir (no child processes!).
+    let (cmdline_args, working_dir) = get_process_cmdline_and_cwd(pid);
 
-    entries.push(WindowEntry {
+    ctx.entries.push(WindowEntry {
         title,
         exe_path,
-        cmdline_args,
-        working_dir: None, // enriched by apps.rs where needed
+        cmdline_args: cmdline_args.unwrap_or_default(),
+        working_dir,
         desktop_id,
         rect: window_rect,
         placement: window_placement,
-        app_kind: AppKind::Generic, // classified by apps.rs
-        browser_tabs: None,         // populated by browsers.rs
-        open_file: None,            // populated by apps.rs
+        app_kind: AppKind::Generic,
+        browser_tabs: None,
+        open_file: None,
     });
 
     true.into()
 }
 
-/// Get the full exe path for a PID.
+/// Get the full exe path for a PID without leaking the process handle.
 fn get_exe_path(pid: u32) -> Option<String> {
     unsafe {
-        let handle =
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let handle = OwnedHandle(raw);
         let mut buf = [0u16; 1024];
         let mut size = buf.len() as u32;
-        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut size).ok()?;
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .ok()?;
         Some(
             OsString::from_wide(&buf[..size as usize])
                 .to_string_lossy()
@@ -158,54 +227,249 @@ fn get_exe_path(pid: u32) -> Option<String> {
     }
 }
 
-/// Get the command-line of a process (best-effort; fails for elevated procs).
-/// Uses WMI via PowerShell to avoid needing SeDebugPrivilege.
-fn get_cmdline(pid: u32) -> Option<Vec<String>> {
-    // We deliberately use a quick PowerShell query rather than
-    // NtQueryInformationProcess + ReadProcessMemory, which requires
-    // matching or higher integrity level.
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "(Get-WmiObject Win32_Process -Filter 'ProcessId={pid}').CommandLine"
-            ),
-        ])
-        .output()
-        .ok()?;
+type NtQueryInfoFn = unsafe extern "system" fn(
+    HANDLE,
+    u32,
+    *mut c_void,
+    u32,
+    *mut u32,
+) -> i32;
 
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-
-    // Split the raw command line into tokens (naive split on spaces for now;
-    // a proper parser would handle quoted args).
-    Some(shell_words_split(&raw))
+#[repr(C)]
+#[derive(Default)]
+struct ProcessBasicInformation {
+    exit_status: isize,
+    peb_base_address: usize,
+    affinity_mask: usize,
+    base_priority: isize,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
 }
 
-/// Very simple command-line splitter that respects double-quoted tokens.
-fn shell_words_split(s: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UnicodeString64 {
+    length: u16,
+    maximum_length: u16,
+    _pad: u32,
+    buffer: u64,
+}
 
-    for ch in s.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ' ' | '\t' if !in_quotes => {
-                if !current.is_empty() {
-                    args.push(current.clone());
-                    current.clear();
-                }
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UnicodeString32 {
+    length: u16,
+    maximum_length: u16,
+    buffer: u32,
+}
+
+/// Read a process's command line and current working directory directly from its PEB.
+/// Returns `(None, None)` gracefully for elevated/protected processes.
+fn get_process_cmdline_and_cwd(pid: u32) -> (Option<Vec<String>>, Option<String>) {
+    unsafe {
+        let Ok(raw_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid) else {
+            return (None, None);
+        };
+        let handle = OwnedHandle(raw_handle);
+
+        let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
+            return (None, None);
+        };
+        let Some(proc_addr) = GetProcAddress(ntdll, s!("NtQueryInformationProcess")) else {
+            return (None, None);
+        };
+        let nt_query: NtQueryInfoFn = std::mem::transmute(proc_addr);
+
+        // Check if target is 32-bit WoW64 (ProcessWow64Information = 26).
+        let mut wow64_peb: usize = 0;
+        let mut ret_len = 0u32;
+        let status_wow = nt_query(
+            handle.0,
+            26,
+            &mut wow64_peb as *mut usize as *mut c_void,
+            std::mem::size_of::<usize>() as u32,
+            &mut ret_len,
+        );
+
+        if status_wow >= 0 && wow64_peb != 0 {
+            // 32-bit PEB layout: ProcessParameters @ 0x10;
+            // CurrentDirectory.DosPath @ 0x24; CommandLine @ 0x40.
+            let Some(params_addr) = read_pod::<u32>(handle.0, wow64_peb + 0x10) else {
+                return (None, None);
+            };
+            if params_addr == 0 {
+                return (None, None);
             }
-            _ => current.push(ch),
+            let cwd = read_pod::<UnicodeString32>(handle.0, params_addr as usize + 0x24)
+                .and_then(|u| read_remote_utf16(handle.0, u.buffer as usize, u.length));
+            let cmd = read_pod::<UnicodeString32>(handle.0, params_addr as usize + 0x40)
+                .and_then(|u| read_remote_utf16(handle.0, u.buffer as usize, u.length))
+                .map(|raw| split_win_cmdline(&raw));
+            return (cmd, cwd);
         }
+
+        // 64-bit ProcessBasicInformation = 0.
+        let mut pbi = ProcessBasicInformation::default();
+        let status = nt_query(
+            handle.0,
+            0,
+            &mut pbi as *mut ProcessBasicInformation as *mut c_void,
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut ret_len,
+        );
+        if status < 0 || pbi.peb_base_address == 0 {
+            return (None, None);
+        }
+
+        // 64-bit PEB layout: ProcessParameters @ 0x20;
+        // CurrentDirectory.DosPath @ 0x38; CommandLine @ 0x70.
+        let Some(params_addr) = read_pod::<u64>(handle.0, pbi.peb_base_address + 0x20) else {
+            return (None, None);
+        };
+        if params_addr == 0 {
+            return (None, None);
+        }
+        let cwd = read_pod::<UnicodeString64>(handle.0, params_addr as usize + 0x38)
+            .and_then(|u| read_remote_utf16(handle.0, u.buffer as usize, u.length));
+        let cmd = read_pod::<UnicodeString64>(handle.0, params_addr as usize + 0x70)
+            .and_then(|u| read_remote_utf16(handle.0, u.buffer as usize, u.length))
+            .map(|raw| split_win_cmdline(&raw));
+
+        (cmd, cwd)
     }
-    if !current.is_empty() {
-        args.push(current);
+}
+
+unsafe fn read_pod<T: Copy + Default>(process: HANDLE, addr: usize) -> Option<T> {
+    if addr == 0 {
+        return None;
     }
+    let mut val = T::default();
+    let mut read = 0usize;
+    ReadProcessMemory(
+        process,
+        addr as *const c_void,
+        &mut val as *mut T as *mut c_void,
+        std::mem::size_of::<T>(),
+        Some(&mut read),
+    )
+    .ok()?;
+    if read == std::mem::size_of::<T>() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+unsafe fn read_remote_utf16(process: HANDLE, addr: usize, byte_len: u16) -> Option<String> {
+    if addr == 0 || byte_len == 0 || !byte_len.is_multiple_of(2) {
+        return None;
+    }
+    let count = (byte_len / 2) as usize;
+    let mut buf = vec![0u16; count];
+    let mut read = 0usize;
+    ReadProcessMemory(
+        process,
+        addr as *const c_void,
+        buf.as_mut_ptr() as *mut c_void,
+        byte_len as usize,
+        Some(&mut read),
+    )
+    .ok()?;
+    let units = read / 2;
+    let s = OsString::from_wide(&buf[..units])
+        .to_string_lossy()
+        .trim_end_matches('\0')
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Split a Windows command line according to `CommandLineToArgvW` rules
+/// (handling backslashes before quotes, escaped quotes, tabs, and empty `""`).
+pub fn split_win_cmdline(s: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+
+        let mut arg = String::new();
+        let mut in_quotes = false;
+
+        while i < chars.len() {
+            let ch = chars[i];
+            if !in_quotes && (ch == ' ' || ch == '\t') {
+                break;
+            }
+            if ch == '\\' {
+                let mut slashes = 0usize;
+                while i < chars.len() && chars[i] == '\\' {
+                    slashes += 1;
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '"' {
+                    for _ in 0..(slashes / 2) {
+                        arg.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        arg.push('"');
+                        i += 1;
+                    } else {
+                        in_quotes = !in_quotes;
+                        i += 1;
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        arg.push('\\');
+                    }
+                }
+            } else if ch == '"' {
+                if in_quotes && i + 1 < chars.len() && chars[i + 1] == '"' {
+                    arg.push('"');
+                    i += 2;
+                } else {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+            } else {
+                arg.push(ch);
+                i += 1;
+            }
+        }
+
+        args.push(arg);
+    }
+
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_win_cmdline_handles_quotes_backslashes_and_empty() {
+        let parsed = split_win_cmdline(
+            r#""C:\Program Files\App\app.exe" --flag="hello \"world\"" "" "C:\My Dir\\" plain"#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                r"C:\Program Files\App\app.exe",
+                r#"--flag=hello "world""#,
+                "",
+                r"C:\My Dir\",
+                "plain",
+            ]
+        );
+    }
 }

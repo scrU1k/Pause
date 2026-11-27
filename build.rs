@@ -5,9 +5,8 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winres::WindowsResource::new();
-        res.set_manifest(r#"
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+        res.set_manifest(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
   <assemblyIdentity
     version="0.1.0.0"
     processorArchitecture="*"
@@ -22,6 +21,12 @@ fn main() {
       </requestedPrivileges>
     </security>
   </trustInfo>
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </asmv3:windowsSettings>
+  </asmv3:application>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <!-- Windows 10 / 11 -->
@@ -31,8 +36,7 @@ fn main() {
   <!-- NOTE: No internetClient or internetClientServer capability is declared.
        Pause is 100% offline. All network calls go to 127.0.0.1 (your own
        browser's DevTools port) and never leave this machine. -->
-</assembly>
-"#);
+</assembly>"#);
         res.compile().unwrap_or_else(|e| {
             // Non-fatal: manifest embedding failing won't break functionality
             eprintln!("cargo:warning=winres manifest embed failed: {e}");

@@ -1,7 +1,7 @@
 // config.rs — Pause user settings, stored in %APPDATA%\Pause\config.toml
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -46,6 +46,15 @@ impl Config {
     /// Validate and clamp fields to their allowed ranges.
     pub fn sanitize(&mut self) {
         self.max_sessions = self.max_sessions.clamp(3, 20);
+        if self.browsers.chrome_port == Some(0) {
+            self.browsers.chrome_port = None;
+        }
+        if self.browsers.brave_port == Some(0) {
+            self.browsers.brave_port = None;
+        }
+        if self.browsers.edge_port == Some(0) {
+            self.browsers.edge_port = None;
+        }
     }
 
     /// Path to config file: `%APPDATA%\Pause\config.toml`
@@ -54,38 +63,52 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let path = Self::path();
-        if path.exists() {
-            match std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| toml::from_str::<Config>(&s).ok())
-            {
-                Some(mut cfg) => {
+        Self::load_checked().0
+    }
+
+    /// Load config from disk, returning any parse/read warning rather than silently discarding it.
+    pub fn load_checked() -> (Self, Option<String>) {
+        Self::load_from_path(&Self::path())
+    }
+
+    pub fn load_from_path(path: &Path) -> (Self, Option<String>) {
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        match std::fs::read_to_string(path) {
+            Ok(raw) => match toml::from_str::<Config>(&raw) {
+                Ok(mut cfg) => {
                     cfg.sanitize();
-                    cfg
+                    (cfg, None)
                 }
-                None => {
-                    tracing::warn!("Failed to parse config.toml — using defaults");
-                    Self::default()
+                Err(e) => {
+                    let msg = format!("Failed to parse {}: {e} — using defaults", path.display());
+                    tracing::warn!("{msg}");
+                    (Self::default(), Some(msg))
                 }
+            },
+            Err(e) => {
+                let msg = format!("Failed to read {}: {e} — using defaults", path.display());
+                tracing::warn!("{msg}");
+                (Self::default(), Some(msg))
             }
-        } else {
-            Self::default()
         }
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        let path = Self::path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let s = toml::to_string_pretty(self)?;
-        std::fs::write(&path, s)?;
+        self.save_to_path(&Self::path())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+        let mut copy = self.clone();
+        copy.sanitize();
+        let s = toml::to_string_pretty(&copy)?;
+        crate::store::write_atomic(path, s.as_bytes())?;
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BrowserConfig {
     /// If set, Pause uses this fixed port for Chrome instead of auto-discovery.
     pub chrome_port: Option<u16>,
@@ -95,27 +118,141 @@ pub struct BrowserConfig {
     pub edge_port: Option<u16>,
 }
 
-impl Default for BrowserConfig {
-    fn default() -> Self {
-        Self {
-            chrome_port: None,
-            brave_port: None,
-            edge_port: None,
-        }
-    }
-}
-
-/// Returns `%APPDATA%\Pause`, creating it if needed.
+/// Returns `%APPDATA%\Pause`, avoiding unsafe current-working-directory fallbacks.
 pub fn data_dir() -> PathBuf {
     let base = std::env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            dirs::data_dir().unwrap_or_else(|| PathBuf::from("."))
-        });
+        .or_else(dirs::data_dir)
+        .or_else(|| dirs::home_dir().map(|h| h.join("AppData").join("Roaming")))
+        .unwrap_or_else(std::env::temp_dir);
     base.join("Pause")
 }
 
 /// Returns `%APPDATA%\Pause\sessions\`
 pub fn sessions_dir() -> PathBuf {
     data_dir().join("sessions")
+}
+
+/// Register or unregister Pause (`pause.exe tray`) in HKCU\...\Run.
+pub fn sync_launch_at_startup(enabled: bool) -> anyhow::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = OsStr::new("Pause")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if status.is_err() {
+            anyhow::bail!("RegOpenKeyExW failed: {status:?}");
+        }
+
+        let res = if enabled {
+            let exe = std::env::current_exe()?;
+            let cmd = format!("\"{}\" tray", exe.display());
+            let wide: Vec<u16> = OsStr::new(&cmd)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let bytes =
+                std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), 0, REG_SZ, Some(bytes))
+        } else {
+            let st = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
+            // ERROR_FILE_NOT_FOUND (2) is fine when already absent.
+            if st.0 == 2 {
+                windows::Win32::Foundation::ERROR_SUCCESS
+            } else {
+                st
+            }
+        };
+
+        let _ = RegCloseKey(hkey);
+        if res.is_err() {
+            anyhow::bail!("Registry update failed: {res:?}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_clamps_max_sessions_and_zero_ports() {
+        let mut cfg = Config {
+            max_sessions: 1,
+            browsers: BrowserConfig {
+                chrome_port: Some(0),
+                brave_port: Some(9222),
+                edge_port: Some(0),
+            },
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.max_sessions, 3);
+        assert_eq!(cfg.browsers.chrome_port, None);
+        assert_eq!(cfg.browsers.brave_port, Some(9222));
+        assert_eq!(cfg.browsers.edge_port, None);
+
+        cfg.max_sessions = 99;
+        cfg.sanitize();
+        assert_eq!(cfg.max_sessions, 20);
+    }
+
+    #[test]
+    fn load_malformed_toml_returns_warning_and_defaults() {
+        let dir = std::env::temp_dir().join(format!("pause_cfg_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "max_sessions = [not valid").unwrap();
+
+        let (cfg, warn) = Config::load_from_path(&path);
+        assert!(warn.is_some());
+        assert_eq!(cfg.max_sessions, 10);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_reload_round_trip() {
+        let dir = std::env::temp_dir().join(format!("pause_cfg_rt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let mut cfg = Config {
+            max_sessions: 15,
+            ..Default::default()
+        };
+        cfg.browsers.chrome_port = Some(9222);
+        cfg.save_to_path(&path).unwrap();
+
+        let (loaded, warn) = Config::load_from_path(&path);
+        assert!(warn.is_none());
+        assert_eq!(loaded.max_sessions, 15);
+        assert_eq!(loaded.browsers.chrome_port, Some(9222));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

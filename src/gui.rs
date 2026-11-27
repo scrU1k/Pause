@@ -1,8 +1,11 @@
 // gui.rs — Pause Minimal Modern Desktop GUI
 // Built with eframe / egui for ultra-low footprint, 100% offline desktop management.
 
-use crate::config::{sessions_dir, Config};
-use crate::model::{AppKind, RestoreStatus, SessionSnapshot, SnapshotTrigger, VirtualDesktop, WindowEntry};
+use crate::config::{sessions_dir, sync_launch_at_startup, Config};
+use crate::failsafe;
+use crate::model::{
+    AppKind, RestoreStatus, SessionSnapshot, SnapshotTrigger, VirtualDesktop, WindowEntry,
+};
 use crate::restore::RestoreReport;
 use crate::store::{self, SessionMeta};
 use eframe::egui::{
@@ -10,6 +13,7 @@ use eframe::egui::{
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,13 +24,12 @@ pub enum Tab {
     Privacy,
 }
 
-#[allow(dead_code)]
 pub enum GuiEvent {
     SnapshotCompleted(Result<(SessionSnapshot, PathBuf), String>),
-    RestoreCompleted(Result<RestoreReport, String>),
+    RestoreCompleted(Result<(RestoreReport, PathBuf), String>),
     LiveRefreshed(Result<(Vec<WindowEntry>, Vec<VirtualDesktop>), String>),
-    SessionDeleted(PathBuf),
-    SessionsReloaded(Vec<SessionMeta>),
+    SessionLoaded(Result<(SessionSnapshot, PathBuf), String>),
+    SessionDeleted(Result<PathBuf, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -55,10 +58,18 @@ pub struct PauseApp {
     is_capturing: bool,
     is_restoring: bool,
 
-    // Config
+    // Failsafe recovery
+    incomplete_restores: Vec<PathBuf>,
+
+    // Shared config + editable port inputs
+    shared_config: Arc<Mutex<Config>>,
     config: Config,
+    chrome_port_input: String,
+    brave_port_input: String,
+    edge_port_input: String,
 
     // Background communication
+    egui_ctx: egui::Context,
     tokio_handle: tokio::runtime::Handle,
     event_tx: Sender<GuiEvent>,
     event_rx: Receiver<GuiEvent>,
@@ -66,15 +77,38 @@ pub struct PauseApp {
 
 impl PauseApp {
     pub fn new(
-        _cc: &eframe::CreationContext<'_>,
+        cc: &eframe::CreationContext<'_>,
         tokio_handle: tokio::runtime::Handle,
+        shared_config: Arc<Mutex<Config>>,
+        config_warning: Option<String>,
+        incomplete_restores: Vec<PathBuf>,
     ) -> Self {
         let (tx, rx) = channel();
         let sessions = store::list_sessions();
-        let config = Config::load();
+        let config = shared_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
-        // Setup custom dark theme
-        Self::apply_theme(&_cc.egui_ctx);
+        Self::apply_theme(&cc.egui_ctx);
+
+        let chrome_port_input = config
+            .browsers
+            .chrome_port
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let brave_port_input = config
+            .browsers
+            .brave_port
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let edge_port_input = config
+            .browsers
+            .edge_port
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+
+        let initial_status = config_warning.map(|w| (StatusKind::Warning, w, Instant::now()));
 
         Self {
             active_tab: Tab::Snapshots,
@@ -84,10 +118,16 @@ impl PauseApp {
             live_windows: None,
             live_desktops: None,
             is_refreshing_live: false,
-            status: None,
+            status: initial_status,
             is_capturing: false,
             is_restoring: false,
+            incomplete_restores,
+            shared_config,
             config,
+            chrome_port_input,
+            brave_port_input,
+            edge_port_input,
+            egui_ctx: cc.egui_ctx.clone(),
             tokio_handle,
             event_tx: tx,
             event_rx: rx,
@@ -98,15 +138,14 @@ impl PauseApp {
         let mut visuals = egui::Visuals::dark();
         visuals.override_text_color = Some(Color32::from_rgb(230, 235, 240));
 
-        // Backgrounds
         visuals.panel_fill = Color32::from_rgb(18, 20, 24);
         visuals.window_fill = Color32::from_rgb(22, 25, 30);
         visuals.faint_bg_color = Color32::from_rgb(28, 32, 40);
         visuals.extreme_bg_color = Color32::from_rgb(14, 16, 20);
 
-        // Widgets
         visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 30, 36);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(42, 48, 58));
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0, Color32::from_rgb(42, 48, 58));
         visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 35, 42);
@@ -114,7 +153,7 @@ impl PauseApp {
         visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 48, 58);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(20, 184, 166)); // Teal highlight
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(20, 184, 166));
         visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
 
         visuals.widgets.active.bg_fill = Color32::from_rgb(20, 184, 166);
@@ -135,6 +174,19 @@ impl PauseApp {
         self.sessions = store::list_sessions();
     }
 
+    fn persist_config(&mut self, status_msg: &str) {
+        self.config.sanitize();
+        if let Err(e) = self.config.save() {
+            self.set_status(StatusKind::Error, format!("Failed to save config: {e}"));
+            return;
+        }
+        {
+            let mut guard = self.shared_config.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = self.config.clone();
+        }
+        self.set_status(StatusKind::Success, status_msg);
+    }
+
     fn trigger_snapshot(&mut self) {
         if self.is_capturing {
             return;
@@ -144,9 +196,12 @@ impl PauseApp {
 
         let tx = self.event_tx.clone();
         let cfg = self.config.clone();
+        let ctx = self.egui_ctx.clone();
 
         self.tokio_handle.spawn(async move {
-            let snap = crate::snapshot::capture_all(SnapshotTrigger::Manual).await;
+            let snap =
+                crate::snapshot::capture_all_with_config(SnapshotTrigger::Manual, &cfg.browsers)
+                    .await;
             match store::save_snapshot(&snap, &cfg) {
                 Ok(path) => {
                     let _ = tx.send(GuiEvent::SnapshotCompleted(Ok((snap, path))));
@@ -155,6 +210,7 @@ impl PauseApp {
                     let _ = tx.send(GuiEvent::SnapshotCompleted(Err(e.to_string())));
                 }
             }
+            ctx.request_repaint();
         });
     }
 
@@ -166,17 +222,41 @@ impl PauseApp {
         self.set_status(StatusKind::Info, "Restoring session windows and desktops...");
 
         let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
 
         self.tokio_handle.spawn(async move {
             match store::load_session(&path) {
                 Ok((mut snap, session_path)) => {
                     let report = crate::restore::restore_session(&mut snap, &session_path).await;
-                    let _ = tx.send(GuiEvent::RestoreCompleted(Ok(report)));
+                    let _ = tx.send(GuiEvent::RestoreCompleted(Ok((report, session_path))));
                 }
                 Err(e) => {
                     let _ = tx.send(GuiEvent::RestoreCompleted(Err(e.to_string())));
                 }
             }
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_inspect(&mut self, path: PathBuf) {
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.tokio_handle.spawn(async move {
+            let res = store::load_session(&path).map_err(|e| e.to_string());
+            let _ = tx.send(GuiEvent::SessionLoaded(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_delete(&mut self, path: PathBuf) {
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.tokio_handle.spawn(async move {
+            let res = std::fs::remove_file(&path)
+                .map(|()| path)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GuiEvent::SessionDeleted(res));
+            ctx.request_repaint();
         });
     }
 
@@ -188,11 +268,24 @@ impl PauseApp {
         self.set_status(StatusKind::Info, "Scanning live open windows and desktops...");
 
         let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let browser_cfg = self.config.browsers.clone();
 
         self.tokio_handle.spawn(async move {
-            let desktops = crate::snapshot::desktops::enumerate_virtual_desktops().unwrap_or_default();
-            let windows = crate::snapshot::windows::enumerate_windows().unwrap_or_default();
-            let _ = tx.send(GuiEvent::LiveRefreshed(Ok((windows, desktops))));
+            let desktops =
+                crate::snapshot::desktops::enumerate_virtual_desktops().unwrap_or_default();
+            let res = match crate::snapshot::windows::enumerate_windows() {
+                Ok(mut windows) => {
+                    for w in &mut windows {
+                        crate::snapshot::apps::classify_and_enrich(w);
+                    }
+                    crate::snapshot::browsers::attach_tabs(&mut windows, &browser_cfg).await;
+                    Ok((windows, desktops))
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(GuiEvent::LiveRefreshed(res));
+            ctx.request_repaint();
         });
     }
 
@@ -223,11 +316,20 @@ impl PauseApp {
                 GuiEvent::RestoreCompleted(res) => {
                     self.is_restoring = false;
                     match res {
-                        Ok(report) => {
+                        Ok((report, restored_path)) => {
+                            self.incomplete_restores.retain(|p| p != &restored_path);
+                            if self.selected_session_path.as_ref() == Some(&restored_path) {
+                                if let Ok((reloaded, _)) = store::load_session(&restored_path) {
+                                    self.selected_session = Some(reloaded);
+                                }
+                            }
                             if report.failed.is_empty() {
                                 self.set_status(
                                     StatusKind::Success,
-                                    format!("Restored all {} application windows successfully!", report.total),
+                                    format!(
+                                        "Restored all {} application windows successfully!",
+                                        report.total
+                                    ),
                                 );
                             } else {
                                 self.set_status(
@@ -256,7 +358,9 @@ impl PauseApp {
                             self.live_desktops = Some(desktops);
                             self.set_status(
                                 StatusKind::Success,
-                                format!("Discovered {count} active windows on {dcount} virtual desktops"),
+                                format!(
+                                    "Discovered {count} active windows on {dcount} virtual desktops"
+                                ),
                             );
                         }
                         Err(e) => {
@@ -264,18 +368,29 @@ impl PauseApp {
                         }
                     }
                 }
-                GuiEvent::SessionDeleted(path) => {
-                    let _ = std::fs::remove_file(&path);
-                    if self.selected_session_path.as_ref() == Some(&path) {
-                        self.selected_session_path = None;
-                        self.selected_session = None;
+                GuiEvent::SessionLoaded(res) => match res {
+                    Ok((snap, path)) => {
+                        self.selected_session = Some(snap);
+                        self.selected_session_path = Some(path);
                     }
-                    self.refresh_sessions();
-                    self.set_status(StatusKind::Info, "Session snapshot removed");
-                }
-                GuiEvent::SessionsReloaded(list) => {
-                    self.sessions = list;
-                }
+                    Err(e) => {
+                        self.set_status(StatusKind::Error, format!("Failed to load snapshot: {e}"));
+                    }
+                },
+                GuiEvent::SessionDeleted(res) => match res {
+                    Ok(path) => {
+                        self.incomplete_restores.retain(|p| p != &path);
+                        if self.selected_session_path.as_ref() == Some(&path) {
+                            self.selected_session_path = None;
+                            self.selected_session = None;
+                        }
+                        self.refresh_sessions();
+                        self.set_status(StatusKind::Info, "Session snapshot removed");
+                    }
+                    Err(e) => {
+                        self.set_status(StatusKind::Error, format!("Delete failed: {e}"));
+                    }
+                },
             }
         }
     }
@@ -285,7 +400,6 @@ impl eframe::App for PauseApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
 
-        // Expire status message after 6 seconds
         if let Some((_, _, time)) = &self.status {
             if time.elapsed() > Duration::from_secs(6) {
                 self.status = None;
@@ -301,13 +415,23 @@ impl eframe::App for PauseApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Logo & App Name
-                    ui.label(RichText::new("⏸").size(22.0).color(Color32::from_rgb(20, 184, 166)));
-                    ui.label(RichText::new("Pause").size(20.0).strong().color(Color32::WHITE));
+                    ui.label(
+                        RichText::new("⏸")
+                            .size(22.0)
+                            .color(Color32::from_rgb(20, 184, 166)),
+                    );
+                    ui.label(
+                        RichText::new("Pause")
+                            .size(20.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .size(11.0)
+                            .color(Color32::from_rgb(120, 130, 145)),
+                    );
 
-                    ui.label(RichText::new("v0.1.0").size(11.0).color(Color32::from_rgb(120, 130, 145)));
-
-                    // Offline status pill
                     ui.add_space(8.0);
                     Frame::new()
                         .fill(Color32::from_rgb(20, 32, 34))
@@ -323,7 +447,6 @@ impl eframe::App for PauseApp {
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Quick Snapshot Action Button
                         let btn_text = if self.is_capturing {
                             "⏳ Capturing..."
                         } else {
@@ -347,7 +470,6 @@ impl eframe::App for PauseApp {
                             self.trigger_snapshot();
                         }
 
-                        // Navigation Tabs
                         ui.add_space(16.0);
                         self.tab_button(ui, Tab::Privacy, "🛡️ Privacy");
                         self.tab_button(ui, Tab::Settings, "⚙️ Settings");
@@ -356,7 +478,6 @@ impl eframe::App for PauseApp {
                     });
                 });
 
-                // Status Banner (if present)
                 if let Some((kind, text, _)) = &self.status {
                     ui.add_space(8.0);
                     let (bg, border, text_color, icon) = match kind {
@@ -407,16 +528,100 @@ impl eframe::App for PauseApp {
                     .fill(Color32::from_rgb(18, 20, 24))
                     .inner_margin(Margin::symmetric(24, 16)),
             )
-            .show(ui, |ui| match self.active_tab {
-                Tab::Snapshots => self.render_snapshots_tab(ui),
-                Tab::LiveDesktops => self.render_live_desktops_tab(ui),
-                Tab::Settings => self.render_settings_tab(ui),
-                Tab::Privacy => self.render_privacy_tab(ui),
+            .show(ui, |ui| {
+                self.render_banners(ui);
+
+                match self.active_tab {
+                    Tab::Snapshots => self.render_snapshots_tab(ui),
+                    Tab::LiveDesktops => self.render_live_desktops_tab(ui),
+                    Tab::Settings => self.render_settings_tab(ui),
+                    Tab::Privacy => self.render_privacy_tab(ui),
+                }
             });
     }
 }
 
 impl PauseApp {
+    fn render_banners(&mut self, ui: &mut egui::Ui) {
+        // First-launch privacy notice banner
+        if !self.config.privacy_notice_shown {
+            Frame::new()
+                .fill(Color32::from_rgb(18, 34, 38))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(20, 184, 166)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "🔒 Privacy Notice: Pause operates 100% offline. Snapshots stay locally in %APPDATA%\\Pause\\sessions\\ and may include window titles, file paths, and non-incognito browser URLs.",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_rgb(190, 235, 230)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Got it").clicked() {
+                                self.config.privacy_notice_shown = true;
+                                self.persist_config("Privacy notice acknowledged");
+                            }
+                        });
+                    });
+                });
+            ui.add_space(10.0);
+        }
+
+        // Failsafe incomplete restore banner
+        if let Some(latest_incomplete) = self.incomplete_restores.first().cloned() {
+            let name = latest_incomplete
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            Frame::new()
+                .fill(Color32::from_rgb(45, 30, 16))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠️ Last restore didn't finish cleanly ({name})."
+                            ))
+                            .size(12.0)
+                            .color(Color32::from_rgb(254, 240, 138)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Dismiss").clicked() {
+                                match failsafe::dismiss_incomplete_restore(&latest_incomplete) {
+                                    Ok(()) => {
+                                        self.incomplete_restores.retain(|p| p != &latest_incomplete);
+                                        self.set_status(
+                                            StatusKind::Info,
+                                            "Incomplete restore warning dismissed",
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.set_status(
+                                            StatusKind::Error,
+                                            format!("Could not dismiss warning: {e}"),
+                                        );
+                                    }
+                                }
+                            }
+                            if ui
+                                .add_enabled(!self.is_restoring, egui::Button::new("▶ Try Again"))
+                                .clicked()
+                            {
+                                self.trigger_restore(latest_incomplete);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(10.0);
+        }
+    }
+
     fn tab_button(&mut self, ui: &mut egui::Ui, tab: Tab, label: &str) {
         let is_active = self.active_tab == tab;
         let text = RichText::new(label).size(13.0).color(if is_active {
@@ -465,6 +670,14 @@ impl PauseApp {
             });
         });
 
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Tip: Save unsaved edits before capturing. Incognito/private tabs are never captured.",
+            )
+            .size(11.0)
+            .color(Color32::from_rgb(130, 140, 155)),
+        );
         ui.add_space(10.0);
 
         if self.sessions.is_empty() {
@@ -509,10 +722,10 @@ impl PauseApp {
             return;
         }
 
-        // Two columns: Snapshot List on Left, Inspector Detail on Right
         let available_height = ui.available_height();
         let total_width = ui.available_width();
-        let list_width = (total_width * 0.45).clamp(320.0, 480.0);
+        let max_list = (total_width - 260.0).max(180.0);
+        let list_width = (total_width * 0.45).min(max_list).clamp(180.0, 480.0);
 
         ui.horizontal(|ui| {
             // Left list of session cards
@@ -529,7 +742,8 @@ impl PauseApp {
                             let mut inspect_target = None;
 
                             for meta in &self.sessions {
-                                let is_selected = self.selected_session_path.as_ref() == Some(&meta.path);
+                                let is_selected =
+                                    self.selected_session_path.as_ref() == Some(&meta.path);
 
                                 Frame::new()
                                     .fill(if is_selected {
@@ -549,7 +763,9 @@ impl PauseApp {
                                     .inner_margin(Margin::symmetric(14, 10))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label(RichText::new(&meta.label).size(14.0).strong());
+                                            ui.label(
+                                                RichText::new(&meta.label).size(14.0).strong(),
+                                            );
                                         });
 
                                         ui.add_space(4.0);
@@ -563,7 +779,6 @@ impl PauseApp {
 
                                         ui.add_space(8.0);
                                         ui.horizontal(|ui| {
-                                            // Restore Button
                                             let r_btn = egui::Button::new(
                                                 RichText::new("▶ Restore")
                                                     .size(12.0)
@@ -576,20 +791,23 @@ impl PauseApp {
                                                 restore_target = Some(meta.path.clone());
                                             }
 
-                                            // View Details Button
-                                            if ui.button(RichText::new("🔍 Inspect").size(12.0)).clicked() {
+                                            if ui
+                                                .button(RichText::new("🔍 Inspect").size(12.0))
+                                                .clicked()
+                                            {
                                                 inspect_target = Some(meta.path.clone());
                                             }
 
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    // Delete Button
                                                     if ui
                                                         .button(
                                                             RichText::new("🗑")
                                                                 .size(12.0)
-                                                                .color(Color32::from_rgb(239, 68, 68)),
+                                                                .color(Color32::from_rgb(
+                                                                    239, 68, 68,
+                                                                )),
                                                         )
                                                         .on_hover_text("Delete snapshot")
                                                         .clicked()
@@ -608,13 +826,10 @@ impl PauseApp {
                                 self.trigger_restore(target);
                             }
                             if let Some(target) = inspect_target {
-                                if let Ok((snap, p)) = store::load_session(&target) {
-                                    self.selected_session = Some(snap);
-                                    self.selected_session_path = Some(p);
-                                }
+                                self.trigger_inspect(target);
                             }
                             if let Some(target) = delete_target {
-                                let _ = self.event_tx.send(GuiEvent::SessionDeleted(target));
+                                self.trigger_delete(target);
                             }
                         });
                 },
@@ -624,29 +839,32 @@ impl PauseApp {
 
             // Right panel: Inspect Selected Session
             ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), available_height),
+                Vec2::new(ui.available_width().max(120.0), available_height),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     let mut restore_session_path = None;
                     if let Some(snap) = &self.selected_session {
                         ui.horizontal(|ui| {
                             ui.heading(RichText::new("Session Details").size(16.0).strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if let Some(path) = &self.selected_session_path {
-                                    let btn = egui::Button::new(
-                                        RichText::new("▶ Restore This Session")
-                                            .size(13.0)
-                                            .strong()
-                                            .color(Color32::BLACK),
-                                    )
-                                    .fill(Color32::from_rgb(20, 184, 166))
-                                    .corner_radius(CornerRadius::same(6));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if let Some(path) = &self.selected_session_path {
+                                        let btn = egui::Button::new(
+                                            RichText::new("▶ Restore This Session")
+                                                .size(13.0)
+                                                .strong()
+                                                .color(Color32::BLACK),
+                                        )
+                                        .fill(Color32::from_rgb(20, 184, 166))
+                                        .corner_radius(CornerRadius::same(6));
 
-                                    if ui.add_enabled(!self.is_restoring, btn).clicked() {
-                                        restore_session_path = Some(path.clone());
+                                        if ui.add_enabled(!self.is_restoring, btn).clicked() {
+                                            restore_session_path = Some(path.clone());
+                                        }
                                     }
-                                }
-                            });
+                                },
+                            );
                         });
 
                         ui.add_space(6.0);
@@ -672,10 +890,13 @@ impl PauseApp {
                                 self.render_snapshot_inspector(ui, snap);
                             });
                     } else {
-                        // Prompt to select
                         ui.vertical_centered(|ui| {
                             ui.add_space(60.0);
-                            ui.label(RichText::new("👈 Select a Snapshot").size(16.0).color(Color32::from_rgb(130, 140, 155)));
+                            ui.label(
+                                RichText::new("👈 Select a Snapshot")
+                                    .size(16.0)
+                                    .color(Color32::from_rgb(130, 140, 155)),
+                            );
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new("Click 'Inspect' on any session from the list to view its open windows, virtual desktop assignments, and browser tabs.")
@@ -694,10 +915,13 @@ impl PauseApp {
     }
 
     fn render_snapshot_inspector(&self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
-        // Summary metrics
         ui.horizontal(|ui| {
             self.metric_chip(ui, "Windows", &snap.windows.len().to_string());
-            self.metric_chip(ui, "Virtual Desktops", &snap.virtual_desktops.len().to_string());
+            self.metric_chip(
+                ui,
+                "Virtual Desktops",
+                &snap.virtual_desktops.len().to_string(),
+            );
             let status_str = match &snap.restore_status {
                 RestoreStatus::NotRestored => "Ready",
                 RestoreStatus::RestoreInProgress => "In Progress",
@@ -709,7 +933,6 @@ impl PauseApp {
 
         ui.add_space(14.0);
 
-        // Group windows by virtual desktop
         let mut by_desktop: std::collections::HashMap<String, Vec<&WindowEntry>> =
             std::collections::HashMap::new();
 
@@ -720,9 +943,11 @@ impl PauseApp {
                 .push(w);
         }
 
-        // Render each desktop
         for (idx, vd) in snap.virtual_desktops.iter().enumerate() {
-            let desktop_name = vd.name.clone().unwrap_or_else(|| format!("Desktop {}", idx + 1));
+            let desktop_name = vd
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("Desktop {}", idx + 1));
             let windows = by_desktop.remove(&vd.id).unwrap_or_default();
 
             Frame::new()
@@ -733,7 +958,7 @@ impl PauseApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("🪟").size(14.0));
-                        ui.label(RichText::new(format!("{desktop_name}")).size(14.0).strong());
+                        ui.label(RichText::new(&desktop_name).size(14.0).strong());
                         ui.label(
                             RichText::new(format!("({} windows)", windows.len()))
                                 .size(11.0)
@@ -751,7 +976,6 @@ impl PauseApp {
             ui.add_space(8.0);
         }
 
-        // Any windows on unmapped desktops
         for (desktop_id, windows) in by_desktop {
             if windows.is_empty() {
                 continue;
@@ -784,8 +1008,17 @@ impl PauseApp {
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).size(11.0).color(Color32::from_rgb(140, 150, 165)));
-                    ui.label(RichText::new(value).size(12.0).strong().color(Color32::from_rgb(45, 212, 191)));
+                    ui.label(
+                        RichText::new(label)
+                            .size(11.0)
+                            .color(Color32::from_rgb(140, 150, 165)),
+                    );
+                    ui.label(
+                        RichText::new(value)
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::from_rgb(45, 212, 191)),
+                    );
                 });
             });
     }
@@ -811,7 +1044,7 @@ impl PauseApp {
                     .color(Color32::from_rgb(120, 180, 200)),
             );
 
-            ui.label(RichText::new(&w.title).size(12.0).strong());
+            ui.add(egui::Label::new(RichText::new(&w.title).size(12.0).strong()).truncate());
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
@@ -822,19 +1055,20 @@ impl PauseApp {
             });
         });
 
-        // Show open file if detected
         if let Some(file) = &w.open_file {
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
-                ui.label(
-                    RichText::new(format!("📄 Open File: {file}"))
-                        .size(11.0)
-                        .color(Color32::from_rgb(140, 180, 160)),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("📄 Open File: {file}"))
+                            .size(11.0)
+                            .color(Color32::from_rgb(140, 180, 160)),
+                    )
+                    .truncate(),
                 );
             });
         }
 
-        // Show browser tab count if present
         if let Some(tabs) = &w.browser_tabs {
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
@@ -898,7 +1132,10 @@ impl PauseApp {
                     }
 
                     for (idx, vd) in desktops.iter().enumerate() {
-                        let dname = vd.name.clone().unwrap_or_else(|| format!("Desktop {}", idx + 1));
+                        let dname = vd
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("Desktop {}", idx + 1));
                         let wins = by_desktop.remove(&vd.id).unwrap_or_default();
 
                         Frame::new()
@@ -909,19 +1146,27 @@ impl PauseApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("🪟").size(16.0));
-                                    ui.label(RichText::new(&dname).size(15.0).strong().color(Color32::WHITE));
+                                    ui.label(
+                                        RichText::new(&dname)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
                                     ui.label(
                                         RichText::new(format!("GUID: {}", vd.id))
                                             .size(10.0)
                                             .color(Color32::from_rgb(100, 110, 125)),
                                     );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{} open windows", wins.len()))
-                                                .size(12.0)
-                                                .color(Color32::from_rgb(45, 212, 191)),
-                                        );
-                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{} open windows", wins.len()))
+                                                    .size(12.0)
+                                                    .color(Color32::from_rgb(45, 212, 191)),
+                                            );
+                                        },
+                                    );
                                 });
 
                                 ui.add_space(8.0);
@@ -944,7 +1189,11 @@ impl PauseApp {
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(16, 12))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(format!("Other Desktop: {desktop_id}")).size(14.0).strong());
+                                ui.label(
+                                    RichText::new(format!("Other Desktop: {desktop_id}"))
+                                        .size(14.0)
+                                        .strong(),
+                                );
                                 ui.add_space(6.0);
                                 for w in wins {
                                     self.render_window_row(ui, w);
@@ -968,94 +1217,183 @@ impl PauseApp {
         ui.heading(RichText::new("Application Settings").size(18.0).strong());
         ui.add_space(14.0);
 
-        let mut config_dirty = false;
+        let mut should_save = false;
 
-        Frame::new()
-            .fill(Color32::from_rgb(24, 28, 35))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(20, 16))
+        ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false; 2])
             .show(ui, |ui| {
-                ui.label(RichText::new("Snapshot Retention Policy").size(15.0).strong());
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Maximum number of snapshots kept. Older sessions are automatically rotated.")
-                        .size(12.0)
-                        .color(Color32::from_rgb(140, 150, 165)),
-                );
+                Frame::new()
+                    .fill(Color32::from_rgb(24, 28, 35))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Snapshot Retention Policy").size(15.0).strong());
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Maximum number of snapshots kept. Older sessions are automatically rotated.",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_rgb(140, 150, 165)),
+                        );
 
-                ui.add_space(8.0);
-                let prev_max = self.config.max_sessions;
-                ui.horizontal(|ui| {
-                    ui.add(egui::Slider::new(&mut self.config.max_sessions, 3..=20).text("Max Snapshots"));
-                });
-                if self.config.max_sessions != prev_max {
-                    config_dirty = true;
-                }
+                        ui.add_space(8.0);
+                        let slider_resp = ui.add(
+                            egui::Slider::new(&mut self.config.max_sessions, 3..=20)
+                                .text("Max Snapshots"),
+                        );
+                        if slider_resp.drag_stopped() || slider_resp.lost_focus() {
+                            store::rotate_sessions(&self.config);
+                            self.refresh_sessions();
+                            should_save = true;
+                        }
 
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(16.0);
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(16.0);
 
-                ui.label(RichText::new("Automated Triggers").size(15.0).strong());
-                ui.add_space(6.0);
+                        ui.label(RichText::new("Automated Triggers & Startup").size(15.0).strong());
+                        ui.add_space(6.0);
 
-                if ui
-                    .checkbox(
-                        &mut self.config.capture_on_shutdown,
-                        "Auto-capture before Windows Shutdown / Restart (Recommended)",
-                    )
-                    .changed()
-                {
-                    config_dirty = true;
-                }
-                ui.label(
-                    RichText::new("  Listens for WM_QUERYENDSESSION to preserve desktop state automatically before power-off.")
-                        .size(11.0)
-                        .color(Color32::from_rgb(120, 130, 145)),
-                );
+                        if ui
+                            .checkbox(
+                                &mut self.config.capture_on_shutdown,
+                                "Auto-capture before Windows Shutdown / Restart (Recommended)",
+                            )
+                            .changed()
+                        {
+                            should_save = true;
+                        }
+                        ui.label(
+                            RichText::new("  Listens for WM_QUERYENDSESSION to preserve desktop state automatically before power-off.")
+                                .size(11.0)
+                                .color(Color32::from_rgb(120, 130, 145)),
+                        );
 
-                ui.add_space(10.0);
+                        ui.add_space(10.0);
 
-                if ui
-                    .checkbox(
-                        &mut self.config.capture_on_sleep,
-                        "Auto-capture before Sleep / Hibernate (Not Recommended)",
-                    )
-                    .changed()
-                {
-                    config_dirty = true;
-                }
-                ui.label(
-                    RichText::new("  ⚠️ Sleep is meant to be instant. This adds a delay before entering low-power mode.")
-                        .size(11.0)
-                        .color(Color32::from_rgb(245, 158, 11)),
-                );
+                        if ui
+                            .checkbox(
+                                &mut self.config.capture_on_sleep,
+                                "Auto-capture before Sleep / Hibernate (Not Recommended)",
+                            )
+                            .changed()
+                        {
+                            should_save = true;
+                        }
+                        ui.label(
+                            RichText::new("  ⚠️ Sleep is meant to be instant. This adds a delay before entering low-power mode.")
+                                .size(11.0)
+                                .color(Color32::from_rgb(245, 158, 11)),
+                        );
 
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(16.0);
+                        ui.add_space(10.0);
 
-                ui.label(RichText::new("Storage & Directories").size(15.0).strong());
-                ui.add_space(8.0);
+                        if ui
+                            .checkbox(
+                                &mut self.config.launch_at_startup,
+                                "Launch Pause tray daemon automatically when Windows starts",
+                            )
+                            .changed()
+                        {
+                            if let Err(e) = sync_launch_at_startup(self.config.launch_at_startup) {
+                                self.set_status(
+                                    StatusKind::Warning,
+                                    format!("Saved setting, but startup registry update failed: {e}"),
+                                );
+                            } else {
+                                should_save = true;
+                            }
+                        }
 
-                ui.horizontal(|ui| {
-                    if ui.button("📂 Open Sessions Directory").clicked() {
-                        let _ = std::process::Command::new("explorer")
-                            .arg(sessions_dir())
-                            .spawn();
-                    }
-                    if ui.button("📂 Open Config Directory").clicked() {
-                        let _ = std::process::Command::new("explorer")
-                            .arg(crate::config::data_dir())
-                            .spawn();
-                    }
-                });
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(16.0);
+
+                        ui.label(
+                            RichText::new("Browser CDP Fixed Ports (Optional)")
+                                .size(15.0)
+                                .strong(),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Leave blank for DevToolsActivePort auto-discovery, or specify a loopback port (e.g. 9222).",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_rgb(140, 150, 165)),
+                        );
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label("Chrome:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.chrome_port_input)
+                                    .desired_width(64.0)
+                                    .hint_text("auto"),
+                            );
+                            ui.add_space(12.0);
+                            ui.label("Brave:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.brave_port_input)
+                                    .desired_width(64.0)
+                                    .hint_text("auto"),
+                            );
+                            ui.add_space(12.0);
+                            ui.label("Edge:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.edge_port_input)
+                                    .desired_width(64.0)
+                                    .hint_text("auto"),
+                            );
+                            if ui.button("Apply Ports").clicked() {
+                                match (
+                                    parse_opt_port(&self.chrome_port_input),
+                                    parse_opt_port(&self.brave_port_input),
+                                    parse_opt_port(&self.edge_port_input),
+                                ) {
+                                    (Ok(c), Ok(b), Ok(e)) => {
+                                        self.config.browsers.chrome_port = c;
+                                        self.config.browsers.brave_port = b;
+                                        self.config.browsers.edge_port = e;
+                                        should_save = true;
+                                    }
+                                    _ => {
+                                        self.set_status(
+                                            StatusKind::Error,
+                                            "Invalid port number (must be 1..65535 or blank)",
+                                        );
+                                    }
+                                }
+                            }
+                        });
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(16.0);
+
+                        ui.label(RichText::new("Storage & Directories").size(15.0).strong());
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            if ui.button("📂 Open Sessions Directory").clicked() {
+                                let dir = sessions_dir();
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            }
+                            if ui.button("📂 Open Config Directory").clicked() {
+                                let dir = crate::config::data_dir();
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            }
+                        });
+                    });
             });
 
-        if config_dirty {
-            let _ = self.config.save();
-            self.set_status(StatusKind::Success, "Settings updated and saved");
+        if should_save {
+            self.persist_config("Settings updated and saved");
         }
     }
 
@@ -1103,19 +1441,27 @@ impl PauseApp {
 
                 let points = [
                     ("No Outbound Sockets", "No network requests are ever dispatched to the internet. The Windows app manifest explicitly declares zero internetClient capabilities."),
-                    ("Local Loopback Only", "Browser tab interrogation talks strictly to 127.0.0.1 (your own browser's local DevTools port)."),
+                    ("Local Loopback Only", "Browser tab interrogation talks strictly to 127.0.0.1 / [::1] (your own browser's local DevTools port)."),
                     ("Transparent Storage", "All snapshots are human-readable JSON files stored strictly under %APPDATA%\\Pause\\sessions\\ on your local drive."),
                     ("No Incognito Tabs", "Incognito / private browser windows are strictly excluded by design for privacy."),
                 ];
 
                 for (heading, body) in points {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("•").size(14.0).color(Color32::from_rgb(20, 184, 166)));
+                        ui.label(
+                            RichText::new("•")
+                                .size(14.0)
+                                .color(Color32::from_rgb(20, 184, 166)),
+                        );
                         ui.label(RichText::new(heading).size(13.0).strong());
                     });
                     ui.horizontal(|ui| {
                         ui.add_space(14.0);
-                        ui.label(RichText::new(body).size(12.0).color(Color32::from_rgb(140, 150, 165)));
+                        ui.label(
+                            RichText::new(body)
+                                .size(12.0)
+                                .color(Color32::from_rgb(140, 150, 165)),
+                        );
                     });
                     ui.add_space(6.0);
                 }
@@ -1123,8 +1469,25 @@ impl PauseApp {
     }
 }
 
+fn parse_opt_port(s: &str) -> Result<Option<u16>, ()> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let p = t.parse::<u16>().map_err(|_| ())?;
+    if p == 0 {
+        return Err(());
+    }
+    Ok(Some(p))
+}
+
 /// Launch the Pause GUI application
-pub fn run_gui(tokio_handle: tokio::runtime::Handle) -> eframe::Result {
+pub fn run_gui(
+    tokio_handle: tokio::runtime::Handle,
+    shared_config: Arc<Mutex<Config>>,
+    config_warning: Option<String>,
+    incomplete_restores: Vec<PathBuf>,
+) -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([940.0, 620.0])
@@ -1136,6 +1499,14 @@ pub fn run_gui(tokio_handle: tokio::runtime::Handle) -> eframe::Result {
     eframe::run_native(
         "Pause",
         native_options,
-        Box::new(move |cc| Ok(Box::new(PauseApp::new(cc, tokio_handle)))),
+        Box::new(move |cc| {
+            Ok(Box::new(PauseApp::new(
+                cc,
+                tokio_handle,
+                shared_config,
+                config_warning,
+                incomplete_restores,
+            )))
+        }),
     )
 }

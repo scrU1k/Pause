@@ -1,63 +1,219 @@
 // restore/launcher.rs — launch processes and wait for their window to appear
 
 use crate::model::WindowEntry;
+use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 use std::time::Duration;
 use tracing::{debug, warn};
-use windows::Win32::Foundation::HWND;
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::System::Threading::{
-    CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
-    NORMAL_PRIORITY_CLASS,
+    CreateProcessW, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+    NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_SHOWNORMAL,
 };
-use windows::Win32::Foundation::LPARAM;
+
+const STILL_ACTIVE_CODE: u32 = 259;
+const ERROR_ELEVATION_REQUIRED_CODE: i32 = 0x800702E4u32 as i32; // HRESULT_FROM_WIN32(740)
+const MAX_SAFE_CMDLINE_CHARS: usize = 28_000;
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Snapshot of currently visible HWNDs matching `exe_path` before launch,
+/// used to detect newly opened windows if the spawned launcher PID hands off.
+fn snapshot_hwnds_for_exe(exe_path: &str) -> HashSet<isize> {
+    let target_name = Path::new(exe_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut set = HashSet::new();
+    if target_name.is_empty() {
+        return set;
+    }
+    let mut state = (target_name, &mut set);
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_exe_hwnds_callback),
+            LPARAM(&mut state as *mut _ as isize),
+        );
+    }
+    set
+}
+
+unsafe extern "system" fn collect_exe_hwnds_callback(
+    hwnd: HWND,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::BOOL {
+    let state = &mut *(lparam.0 as *mut (String, &mut HashSet<isize>));
+    if !IsWindowVisible(hwnd).as_bool() {
+        return true.into();
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if let Some(exe) = exe_basename_for_pid(pid) {
+        if exe == state.0 {
+            state.1.insert(hwnd.0 as isize);
+        }
+    }
+    true.into()
+}
+
+fn exe_basename_for_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let handle = OwnedHandle(raw);
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .ok()?;
+        let path = std::ffi::OsString::from_wide(&buf[..size as usize])
+            .to_string_lossy()
+            .into_owned();
+        Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+    }
+}
 
 /// Launch an app and wait up to `timeout` for its window to appear.
-/// Returns the HWND of the new window, or None if it didn't appear in time.
-pub async fn launch_and_wait(
-    entry: &WindowEntry,
-    timeout: Duration,
-) -> anyhow::Result<Option<HWND>> {
+/// Returns `Err` if the process failed to start or no window appeared within `timeout`.
+pub async fn launch_and_wait(entry: &WindowEntry, timeout: Duration) -> anyhow::Result<HWND> {
     let args = crate::snapshot::apps::build_launch_args(entry);
-    let pid = launch_process(&entry.exe_path, &args)?;
+    let existing = snapshot_hwnds_for_exe(&entry.exe_path);
+    let pid = launch_process(&entry.exe_path, &args, entry.working_dir.as_deref())?;
 
-    // Poll for the window to appear.
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
         if let Some(hwnd) = find_window_for_pid(pid) {
-            return Ok(Some(hwnd));
+            return Ok(hwnd);
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // If the spawned launcher/stub process already exited (single-instance handoff
+        // or Electron/Terminal stub), look for a newly created visible window of the same exe.
+        if !is_pid_running(pid) {
+            let current = snapshot_hwnds_for_exe(&entry.exe_path);
+            if let Some(&new_raw) = current.difference(&existing).next() {
+                return Ok(HWND(new_raw as *mut std::ffi::c_void));
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     warn!(
         "Window for '{}' (pid {}) did not appear within {:?}",
         entry.title, pid, timeout
     );
-    Ok(None)
+    anyhow::bail!("Window did not appear within {}s", timeout.as_secs())
 }
 
-/// Launch a browser with a list of URLs as command-line arguments.
+fn is_pid_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let handle = OwnedHandle(raw);
+        let mut code = 0u32;
+        GetExitCodeProcess(handle.0, &mut code).is_ok() && code == STILL_ACTIVE_CODE
+    }
+}
+
+/// Launch a browser with preserved profile flags and URLs batched within the
+/// Windows `CreateProcessW` command-line character limit.
 pub fn launch_browser(
     exe_path: &str,
+    orig_cmdline_args: &[String],
+    working_dir: Option<&str>,
     urls: &[String],
     cdp_port: Option<u16>,
 ) -> anyhow::Result<u32> {
-    let mut args = vec![];
+    // Preserve profile/user-data flags while dropping argv[0], old remote debugging flags, and raw URLs.
+    let mut base_args: Vec<String> = orig_cmdline_args
+        .iter()
+        .skip(1)
+        .filter(|a| {
+            !a.starts_with("--remote-debugging-port")
+                && !a.starts_with("--remote-debugging-address")
+                && !a.starts_with("http://")
+                && !a.starts_with("https://")
+        })
+        .cloned()
+        .collect();
+
     if let Some(port) = cdp_port {
-        args.push(format!("--remote-debugging-port={port}"));
-        args.push("--remote-debugging-address=127.0.0.1".to_string());
+        base_args.push(format!("--remote-debugging-port={port}"));
+        base_args.push("--remote-debugging-address=127.0.0.1".to_string());
     }
-    args.extend_from_slice(urls);
-    launch_process(exe_path, &args)
+
+    if urls.is_empty() {
+        return launch_process(exe_path, &base_args, working_dir);
+    }
+
+    // Batch URLs so no CreateProcessW invocation exceeds MAX_SAFE_CMDLINE_CHARS.
+    let mut first_pid = None;
+    let mut batch: Vec<String> = base_args.clone();
+    let mut batch_len = build_cmdline(exe_path, &batch).len();
+
+    for url in urls {
+        let quoted_len = quote_win_arg(url).len() + 1;
+        if !batch.is_empty() && batch_len + quoted_len > MAX_SAFE_CMDLINE_CHARS {
+            let pid = launch_process(exe_path, &batch, working_dir)?;
+            if first_pid.is_none() {
+                first_pid = Some(pid);
+            }
+            batch = vec![];
+            batch_len = quote_win_arg(exe_path).len();
+        }
+        batch.push(url.clone());
+        batch_len += quoted_len;
+    }
+
+    if !batch.is_empty() {
+        let pid = launch_process(exe_path, &batch, working_dir)?;
+        if first_pid.is_none() {
+            first_pid = Some(pid);
+        }
+    }
+
+    first_pid.ok_or_else(|| anyhow::anyhow!("Failed to launch browser"))
 }
 
-/// Create a new process and return its PID.
-fn launch_process(exe_path: &str, args: &[String]) -> anyhow::Result<u32> {
-    // Build the command-line string: `"exe_path" arg1 arg2 ...`
+/// Create a new process and return its PID, falling back to UAC `ShellExecuteExW`
+/// if `CreateProcessW` returns `ERROR_ELEVATION_REQUIRED`.
+pub fn launch_process(
+    exe_path: &str,
+    args: &[String],
+    working_dir: Option<&str>,
+) -> anyhow::Result<u32> {
     let cmdline = build_cmdline(exe_path, args);
     let mut cmdline_wide: Vec<u16> = OsStr::new(&cmdline)
         .encode_wide()
@@ -69,6 +225,14 @@ fn launch_process(exe_path: &str, args: &[String]) -> anyhow::Result<u32> {
         .chain(std::iter::once(0))
         .collect();
 
+    let valid_cwd_wide: Option<Vec<u16>> = working_dir
+        .filter(|d| Path::new(d).is_dir())
+        .map(|d| OsStr::new(d).encode_wide().chain(std::iter::once(0)).collect());
+    let cwd_pcwstr = valid_cwd_wide
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+
     let si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -76,70 +240,193 @@ fn launch_process(exe_path: &str, args: &[String]) -> anyhow::Result<u32> {
     let mut pi = PROCESS_INFORMATION::default();
 
     unsafe {
-        CreateProcessW(
-            windows::core::PCWSTR(exe_wide.as_ptr()),
-            windows::core::PWSTR(cmdline_wide.as_mut_ptr()),
+        match CreateProcessW(
+            PCWSTR(exe_wide.as_ptr()),
+            PWSTR(cmdline_wide.as_mut_ptr()),
             None,
             None,
             false,
             NORMAL_PRIORITY_CLASS,
             None,
-            None,
+            cwd_pcwstr,
             &si,
             &mut pi,
-        )?;
-        let pid = pi.dwProcessId;
-        let _ = windows::Win32::Foundation::CloseHandle(pi.hProcess);
-        let _ = windows::Win32::Foundation::CloseHandle(pi.hThread);
-        debug!("Launched '{}' — pid {}", exe_path, pid);
-        Ok(pid)
+        ) {
+            Ok(()) => {
+                let pid = pi.dwProcessId;
+                let _ = CloseHandle(pi.hProcess);
+                let _ = CloseHandle(pi.hThread);
+                debug!("Launched '{}' — pid {}", exe_path, pid);
+                Ok(pid)
+            }
+            Err(e) if e.code().0 == ERROR_ELEVATION_REQUIRED_CODE => {
+                debug!("Elevation required for '{}', invoking ShellExecuteExW", exe_path);
+                launch_elevated(exe_path, args, working_dir)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
-fn build_cmdline(exe: &str, args: &[String]) -> String {
-    let mut s = format!("\"{exe}\"");
-    for a in args {
-        if a.contains(' ') {
-            s.push_str(&format!(" \"{a}\""));
+unsafe fn launch_elevated(
+    exe_path: &str,
+    args: &[String],
+    working_dir: Option<&str>,
+) -> anyhow::Result<u32> {
+    use windows::Win32::System::Threading::GetProcessId;
+
+    let params_str: String = args
+        .iter()
+        .map(|a| quote_win_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let exe_wide: Vec<u16> = OsStr::new(exe_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_wide: Vec<u16> = OsStr::new(&params_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let cwd_wide: Option<Vec<u16>> = working_dir
+        .filter(|d| Path::new(d).is_dir())
+        .map(|d| OsStr::new(d).encode_wide().chain(std::iter::once(0)).collect());
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe_wide.as_ptr()),
+        lpParameters: if args.is_empty() {
+            PCWSTR::null()
         } else {
-            s.push(' ');
-            s.push_str(a);
+            PCWSTR(params_wide.as_ptr())
+        },
+        lpDirectory: cwd_wide
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    ShellExecuteExW(&mut sei)?;
+    if sei.hProcess.is_invalid() {
+        return Ok(0);
+    }
+    let handle = OwnedHandle(sei.hProcess);
+    let pid = GetProcessId(handle.0);
+    Ok(pid)
+}
+
+/// Escape a single argument according to Windows `CommandLineToArgvW` rules.
+pub fn quote_win_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if !arg
+        .chars()
+        .any(|c| matches!(c, ' ' | '\t' | '\n' | '\u{000B}' | '"'))
+    {
+        return arg.to_string();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(other);
+                backslashes = 0;
+            }
         }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+pub fn build_cmdline(exe: &str, args: &[String]) -> String {
+    let mut s = quote_win_arg(exe);
+    for a in args {
+        s.push(' ');
+        s.push_str(&quote_win_arg(a));
     }
     s
 }
 
-/// Find the first visible top-level window belonging to a PID.
+struct FindState {
+    target_pid: u32,
+    result: Option<HWND>,
+}
+
+/// Find the first visible top-level window belonging to `target_pid` (zero heap allocation).
 fn find_window_for_pid(target_pid: u32) -> Option<HWND> {
-    let mut result: Option<HWND> = None;
+    if target_pid == 0 {
+        return None;
+    }
+    let mut state = FindState {
+        target_pid,
+        result: None,
+    };
     unsafe {
-        let ptr = &mut result as *mut Option<HWND>;
-        // We pack (pid, result_ptr) into a single LPARAM via a Box.
-        let state = Box::new((target_pid, ptr));
         let _ = EnumWindows(
             Some(find_window_callback),
-            LPARAM(Box::into_raw(state) as isize),
+            LPARAM(&mut state as *mut FindState as isize),
         );
     }
-    result
+    state.result
 }
 
 unsafe extern "system" fn find_window_callback(
     hwnd: HWND,
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::BOOL {
-    let state = &mut *(lparam.0 as *mut (u32, *mut Option<HWND>));
-    let target_pid = state.0;
-    let result_ptr = state.1;
-
+    let state = &mut *(lparam.0 as *mut FindState);
     if !IsWindowVisible(hwnd).as_bool() {
         return true.into();
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == target_pid {
-        *result_ptr = Some(hwnd);
-        return false.into(); // stop enumeration
+    if pid == state.target_pid {
+        state.result = Some(hwnd);
+        return false.into();
     }
     true.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::windows::split_win_cmdline;
+
+    #[test]
+    fn quote_and_split_round_trip() {
+        let args = vec![
+            r"C:\Program Files\My App\app.exe".to_string(),
+            "".to_string(),
+            r#"--msg=hello "world""#.to_string(),
+            r"C:\Trailing Slash\".to_string(),
+            "tab\targ".to_string(),
+        ];
+        let cmdline = build_cmdline(&args[0], &args[1..]);
+        let parsed = split_win_cmdline(&cmdline);
+        assert_eq!(parsed, args);
+    }
 }

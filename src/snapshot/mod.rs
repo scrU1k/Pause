@@ -5,14 +5,20 @@ pub mod browsers;
 pub mod desktops;
 pub mod windows;
 
+use crate::config::BrowserConfig;
 use crate::model::{SessionSnapshot, SnapshotTrigger};
 use tracing::{error, info, warn};
 
 /// Capture the full current session and return a populated snapshot.
-/// This is the single entry point called by every trigger (manual,
-/// shutdown, sleep). It is intentionally synchronous-friendly: the
-/// shutdown handler has only ~5 s before Windows force-kills us.
+#[allow(dead_code)]
 pub async fn capture_all(trigger: SnapshotTrigger) -> SessionSnapshot {
+    capture_all_with_config(trigger, &BrowserConfig::default()).await
+}
+
+pub async fn capture_all_with_config(
+    trigger: SnapshotTrigger,
+    browser_cfg: &BrowserConfig,
+) -> SessionSnapshot {
     let mut snap = SessionSnapshot::new(trigger);
 
     info!("Pause: starting snapshot (trigger={:?})", snap.trigger);
@@ -47,7 +53,7 @@ pub async fn capture_all(trigger: SnapshotTrigger) -> SessionSnapshot {
     }
 
     // 4. Browser tabs via CDP (async — connect to 127.0.0.1 only).
-    browsers::attach_tabs(&mut snap.windows).await;
+    browsers::attach_tabs(&mut snap.windows, browser_cfg).await;
 
     info!(
         "Pause: snapshot complete — {} windows, {} desktops",
