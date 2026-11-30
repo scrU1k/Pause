@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
     SHOW_WINDOW_CMD, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
 };
@@ -143,6 +143,22 @@ unsafe extern "system" fn enum_windows_callback(
         return true.into();
     }
 
+    let class_name = get_window_class_name(hwnd);
+
+    let desktop_id = ctx
+        .desktops
+        .get_window_desktop_id(hwnd)
+        .unwrap_or_else(|_| "unknown".to_string());
+
+    if is_background_os_window(
+        &class_name,
+        &exe_path,
+        &desktop_id,
+        ctx.desktops.is_available(),
+    ) {
+        return true.into();
+    }
+
     // Window placement (normal / min / max).
     let mut placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -181,11 +197,6 @@ unsafe extern "system" fn enum_windows_callback(
 
     tracing::debug!("Captured window (pid={pid}, exe='{}')", exe_path);
 
-    let desktop_id = ctx
-        .desktops
-        .get_window_desktop_id(hwnd)
-        .unwrap_or_else(|_| "unknown".to_string());
-
     // Fast in-memory PEB read for cmdline & working_dir (no child processes!).
     let (cmdline_args, working_dir) = get_process_cmdline_and_cwd(pid);
 
@@ -203,6 +214,77 @@ unsafe extern "system" fn enum_windows_callback(
     });
 
     true.into()
+}
+
+fn get_window_class_name(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 256];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len <= 0 {
+            return String::new();
+        }
+        OsString::from_wide(&buf[..len as usize])
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Filter out Windows OS background hosts, shell surfaces, and suspended/unassigned UWP frames
+/// that Windows manages automatically rather than user-opened application windows.
+pub(crate) fn is_background_os_window(
+    class_name: &str,
+    exe_path: &str,
+    desktop_id: &str,
+    has_vd_mgr: bool,
+) -> bool {
+    if matches!(
+        class_name,
+        "Windows.UI.Core.CoreWindow"
+            | "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+    ) {
+        return true;
+    }
+
+    let exe_name = std::path::Path::new(exe_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if matches!(
+        exe_name.as_str(),
+        "textinputhost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "searchui.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "shellhost.exe"
+            | "lockapp.exe"
+            | "widgets.exe"
+            | "widgetservice.exe"
+            | "crossdeviceresume.exe"
+            | "gamebar.exe"
+            | "gamebarpresencewriter.exe"
+            | "systemsettings.exe"
+    ) {
+        return true;
+    }
+
+    let unassigned_desktop = desktop_id == "unknown" || desktop_id.starts_with("00000000");
+    if has_vd_mgr
+        && unassigned_desktop
+        && (class_name == "ApplicationFrameWindow"
+            || exe_name == "applicationframehost.exe"
+            || exe_name == "phoneexperiencehost.exe")
+    {
+        return true;
+    }
+
+    false
 }
 
 /// Get the full exe path for a PID without leaking the process handle.
@@ -471,5 +553,33 @@ mod tests {
                 "plain",
             ]
         );
+    }
+
+    #[test]
+    fn filters_background_os_and_suspended_uwp_windows() {
+        assert!(is_background_os_window(
+            "Windows.UI.Core.CoreWindow",
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS\TextInputHost.exe",
+            "unknown",
+            true,
+        ));
+        assert!(is_background_os_window(
+            "ApplicationFrameWindow",
+            r"C:\Windows\System32\ApplicationFrameHost.exe",
+            "00000000-0000-0000-0000-000000000000",
+            true,
+        ));
+        assert!(!is_background_os_window(
+            "ApplicationFrameWindow",
+            r"C:\Windows\System32\ApplicationFrameHost.exe",
+            "0547bb52-7eb8-4f06-b66c-86a2513c850c",
+            true,
+        ));
+        assert!(!is_background_os_window(
+            "Chrome_WidgetWin_1",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "0547bb52-7eb8-4f06-b66c-86a2513c850c",
+            true,
+        ));
     }
 }

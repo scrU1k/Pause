@@ -54,6 +54,10 @@ impl DesktopSession {
         Self { mgr, _com }
     }
 
+    pub fn is_available(&self) -> bool {
+        self.mgr.is_some()
+    }
+
     pub fn get_window_desktop_id(&self, hwnd: HWND) -> anyhow::Result<String> {
         let Some(mgr) = &self.mgr else {
             anyhow::bail!("IVirtualDesktopManager unavailable");

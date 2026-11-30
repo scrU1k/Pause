@@ -168,6 +168,10 @@ pub struct SessionMeta {
     pub filename: String,
     /// Human-readable label: "📌 22 Nov 2026 19:54:30 — Manual"
     pub label: String,
+    /// Clean timestamp display for GUI cards without emoji: "22 Nov 2026 · 19:54:30"
+    pub timestamp_display: String,
+    /// Clean trigger label: "Manual", "Shutdown", "Sleep", "Hibernate"
+    pub trigger_name: &'static str,
     /// Icon prefix from trigger slug.
     #[allow(dead_code)]
     pub icon: &'static str,
@@ -226,6 +230,7 @@ impl SessionMeta {
             String::new()
         };
 
+        let timestamp_display = format!("{day} {month_name} {year} · {hour}:{min}:{sec}{suffix}");
         let label = format!(
             "{icon} {day} {month_name} {year} {hour}:{min}:{sec} — {trigger_name}{suffix}"
         );
@@ -234,6 +239,8 @@ impl SessionMeta {
             path,
             filename,
             label,
+            timestamp_display,
+            trigger_name,
             icon,
         })
     }

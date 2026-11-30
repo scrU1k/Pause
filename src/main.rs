@@ -3,9 +3,12 @@
 // PRIVACY: Pause never connects to the internet. All network calls go strictly
 // to 127.0.0.1 (your own browser's DevTools port) only.
 
+#![windows_subsystem = "windows"]
+
 mod config;
 mod failsafe;
 mod gui;
+mod icons;
 mod model;
 mod restore;
 mod snapshot;
@@ -52,14 +55,29 @@ fn acquire_single_instance(name: windows::core::PCWSTR) -> Option<SingleInstance
     }
 }
 
+fn attach_parent_console_if_cli(args: &[String]) {
+    if args.len() > 1 {
+        let cmd = args[1].to_ascii_lowercase();
+        if cmd != "gui" && cmd != "tray" {
+            unsafe {
+                let _ = windows::Win32::System::Console::AttachConsole(
+                    windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+                );
+            }
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    attach_parent_console_if_cli(&args);
+
     let _log_guard = setup_logging();
     info!("Pause starting up — version {}", env!("CARGO_PKG_VERSION"));
 
     let rt = tokio::runtime::Runtime::new()?;
     let handle = rt.handle().clone();
 
-    let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 {
         let cmd = args[1].to_ascii_lowercase();
         match cmd.as_str() {

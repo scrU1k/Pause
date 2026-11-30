@@ -3,15 +3,19 @@
 
 use crate::config::{sessions_dir, sync_launch_at_startup, Config};
 use crate::failsafe;
+use crate::icons::{paint_icon, paint_icon_in_rect, IconKind};
 use crate::model::{
-    AppKind, RestoreStatus, SessionSnapshot, SnapshotTrigger, VirtualDesktop, WindowEntry,
+    AppKind, BrowserFlavor, RestoreStatus, SessionSnapshot, SnapshotTrigger, VirtualDesktop,
+    WindowEntry,
 };
 use crate::restore::RestoreReport;
 use crate::store::{self, SessionMeta};
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2,
+    self, Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, Vec2,
 };
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,7 +36,7 @@ pub enum GuiEvent {
     SessionDeleted(Result<PathBuf, String>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum StatusKind {
     Success,
     Info,
@@ -90,7 +94,18 @@ impl PauseApp {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
+        Self::apply_fonts(&cc.egui_ctx);
         Self::apply_theme(&cc.egui_ctx);
+
+        // Auto-select the newest session on startup so the Inspector is immediately useful.
+        let (selected_session_path, selected_session) = if let Some(first) = sessions.first() {
+            match store::load_session(&first.path) {
+                Ok((snap, path)) => (Some(path), Some(snap)),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
 
         let chrome_port_input = config
             .browsers
@@ -113,8 +128,8 @@ impl PauseApp {
         Self {
             active_tab: Tab::Snapshots,
             sessions,
-            selected_session_path: None,
-            selected_session: None,
+            selected_session_path,
+            selected_session,
             live_windows: None,
             live_desktops: None,
             is_refreshing_live: false,
@@ -134,14 +149,39 @@ impl PauseApp {
         }
     }
 
+    fn apply_fonts(ctx: &egui::Context) {
+        let mut fonts = egui::FontDefinitions::default();
+        let segoe_path = Path::new(r"C:\Windows\Fonts\segoeui.ttf");
+        if let Ok(bytes) = std::fs::read(segoe_path) {
+            fonts.font_data.insert(
+                "segoe_ui".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                list.insert(0, "segoe_ui".to_owned());
+            }
+        }
+        let consola_path = Path::new(r"C:\Windows\Fonts\consola.ttf");
+        if let Ok(bytes) = std::fs::read(consola_path) {
+            fonts.font_data.insert(
+                "consolas".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                list.insert(0, "consolas".to_owned());
+            }
+        }
+        ctx.set_fonts(fonts);
+    }
+
     fn apply_theme(ctx: &egui::Context) {
         let mut visuals = egui::Visuals::dark();
-        visuals.override_text_color = Some(Color32::from_rgb(230, 235, 240));
+        visuals.override_text_color = Some(Color32::from_rgb(232, 236, 242));
 
-        visuals.panel_fill = Color32::from_rgb(18, 20, 24);
+        visuals.panel_fill = Color32::from_rgb(17, 19, 24);
         visuals.window_fill = Color32::from_rgb(22, 25, 30);
         visuals.faint_bg_color = Color32::from_rgb(28, 32, 40);
-        visuals.extreme_bg_color = Color32::from_rgb(14, 16, 20);
+        visuals.extreme_bg_color = Color32::from_rgb(13, 15, 19);
 
         visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 30, 36);
         visuals.widgets.noninteractive.bg_stroke =
@@ -380,11 +420,25 @@ impl PauseApp {
                 GuiEvent::SessionDeleted(res) => match res {
                     Ok(path) => {
                         self.incomplete_restores.retain(|p| p != &path);
-                        if self.selected_session_path.as_ref() == Some(&path) {
-                            self.selected_session_path = None;
-                            self.selected_session = None;
-                        }
+                        let deleted_selected = self.selected_session_path.as_ref() == Some(&path);
                         self.refresh_sessions();
+                        if deleted_selected {
+                            if let Some(first) = self.sessions.first() {
+                                match store::load_session(&first.path) {
+                                    Ok((snap, p)) => {
+                                        self.selected_session = Some(snap);
+                                        self.selected_session_path = Some(p);
+                                    }
+                                    Err(_) => {
+                                        self.selected_session_path = None;
+                                        self.selected_session = None;
+                                    }
+                                }
+                            } else {
+                                self.selected_session_path = None;
+                                self.selected_session = None;
+                            }
+                        }
                         self.set_status(StatusKind::Info, "Session snapshot removed");
                     }
                     Err(e) => {
@@ -410,16 +464,14 @@ impl eframe::App for PauseApp {
         egui::Panel::top("header_panel")
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(15, 17, 21))
-                    .inner_margin(Margin::symmetric(20, 14)),
+                    .fill(Color32::from_rgb(14, 16, 20))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(30, 35, 44)))
+                    .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("⏸")
-                            .size(22.0)
-                            .color(Color32::from_rgb(20, 184, 166)),
-                    );
+                    paint_icon(ui, IconKind::PauseLogo, 26.0, Color32::from_rgb(20, 184, 166));
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new("Pause")
                             .size(20.0)
@@ -434,47 +486,69 @@ impl eframe::App for PauseApp {
 
                     ui.add_space(8.0);
                     Frame::new()
-                        .fill(Color32::from_rgb(20, 32, 34))
+                        .fill(Color32::from_rgb(18, 30, 32))
                         .stroke(Stroke::new(1.0, Color32::from_rgb(20, 184, 166)))
                         .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(8, 2))
+                        .inner_margin(Margin::symmetric(10, 3))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("🔒 100% Offline")
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(45, 212, 191)),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                paint_icon(
+                                    ui,
+                                    IconKind::Lock,
+                                    12.0,
+                                    Color32::from_rgb(45, 212, 191),
+                                );
+                                ui.label(
+                                    RichText::new("100% Offline")
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(45, 212, 191)),
+                                );
+                            });
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn_text = if self.is_capturing {
-                            "⏳ Capturing..."
+                        // Primary Capture Snapshot button — sized up for instant access
+                        let (fill, text_color, label) = if self.is_capturing {
+                            (
+                                Color32::from_rgb(245, 158, 11),
+                                Color32::from_rgb(20, 14, 6),
+                                "Capturing...",
+                            )
                         } else {
-                            "📸 Snapshot Now"
+                            (
+                                Color32::from_rgb(20, 184, 166),
+                                Color32::from_rgb(10, 20, 20),
+                                "Capture Snapshot",
+                            )
                         };
 
-                        let btn = egui::Button::new(
-                            RichText::new(btn_text)
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::from_rgb(10, 20, 20)),
-                        )
-                        .fill(if self.is_capturing {
-                            Color32::from_rgb(245, 158, 11)
-                        } else {
-                            Color32::from_rgb(20, 184, 166)
-                        })
-                        .corner_radius(CornerRadius::same(8));
-
-                        if ui.add_enabled(!self.is_capturing, btn).clicked() {
+                        let cap_resp = icon_button(
+                            ui,
+                            !self.is_capturing,
+                            IconButtonStyle {
+                                icon: Some(IconKind::Camera),
+                                icon_size: 16.0,
+                                text: label,
+                                text_size: 14.0,
+                                strong: true,
+                                text_color,
+                                fill,
+                                hover_fill: Color32::from_rgb(45, 212, 191),
+                                stroke: Stroke::NONE,
+                                padding: Margin::symmetric(16, 9),
+                                min_size: Vec2::new(168.0, 36.0),
+                            },
+                        );
+                        if cap_resp.clicked() {
                             self.trigger_snapshot();
                         }
 
                         ui.add_space(16.0);
-                        self.tab_button(ui, Tab::Privacy, "🛡️ Privacy");
-                        self.tab_button(ui, Tab::Settings, "⚙️ Settings");
-                        self.tab_button(ui, Tab::LiveDesktops, "🪟 Live Desktops");
-                        self.tab_button(ui, Tab::Snapshots, "📸 Snapshots");
+                        self.tab_button(ui, Tab::Privacy, IconKind::Shield, "Privacy");
+                        self.tab_button(ui, Tab::Settings, IconKind::Sliders, "Settings");
+                        self.tab_button(ui, Tab::LiveDesktops, IconKind::Desktop, "Live Desktops");
+                        self.tab_button(ui, Tab::Snapshots, IconKind::Camera, "Snapshots");
                     });
                 });
 
@@ -485,25 +559,25 @@ impl eframe::App for PauseApp {
                             Color32::from_rgb(16, 36, 28),
                             Color32::from_rgb(34, 197, 94),
                             Color32::from_rgb(187, 247, 208),
-                            "✅",
+                            IconKind::Check,
                         ),
                         StatusKind::Info => (
                             Color32::from_rgb(16, 32, 44),
                             Color32::from_rgb(14, 165, 233),
                             Color32::from_rgb(186, 230, 253),
-                            "ℹ️",
+                            IconKind::Info,
                         ),
                         StatusKind::Warning => (
                             Color32::from_rgb(42, 32, 16),
                             Color32::from_rgb(245, 158, 11),
                             Color32::from_rgb(254, 240, 138),
-                            "⚠️",
+                            IconKind::Warning,
                         ),
                         StatusKind::Error => (
                             Color32::from_rgb(44, 20, 24),
                             Color32::from_rgb(239, 68, 68),
                             Color32::from_rgb(254, 202, 202),
-                            "❌",
+                            IconKind::Error,
                         ),
                     };
 
@@ -514,7 +588,7 @@ impl eframe::App for PauseApp {
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(icon).size(13.0));
+                                paint_icon(ui, icon, 14.0, border);
                                 ui.label(RichText::new(text).size(12.0).color(text_color));
                             });
                         });
@@ -543,7 +617,6 @@ impl eframe::App for PauseApp {
 
 impl PauseApp {
     fn render_banners(&mut self, ui: &mut egui::Ui) {
-        // First-launch privacy notice banner
         if !self.config.privacy_notice_shown {
             Frame::new()
                 .fill(Color32::from_rgb(18, 34, 38))
@@ -551,26 +624,37 @@ impl PauseApp {
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "🔒 Privacy Notice: Pause operates 100% offline. Snapshots stay locally in %APPDATA%\\Pause\\sessions\\ and may include window titles, file paths, and non-incognito browser URLs.",
-                            )
-                            .size(12.0)
-                            .color(Color32::from_rgb(190, 235, 230)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            paint_icon(
+                                ui,
+                                IconKind::Lock,
+                                14.0,
+                                Color32::from_rgb(45, 212, 191),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Privacy Notice: Pause operates 100% offline. Snapshots stay locally in %APPDATA%\\Pause\\sessions\\ and may include window titles, file paths, and non-incognito browser URLs.",
+                                    )
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(190, 235, 230)),
+                                )
+                                .wrap(),
+                            );
+                        },
+                        |ui| {
                             if ui.button("Got it").clicked() {
                                 self.config.privacy_notice_shown = true;
                                 self.persist_config("Privacy notice acknowledged");
                             }
-                        });
-                    });
+                        },
+                    );
                 });
             ui.add_space(10.0);
         }
 
-        // Failsafe incomplete restore banner
         if let Some(latest_incomplete) = self.incomplete_restores.first().cloned() {
             let name = latest_incomplete
                 .file_name()
@@ -583,15 +667,24 @@ impl PauseApp {
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "⚠️ Last restore didn't finish cleanly ({name})."
-                            ))
-                            .size(12.0)
-                            .color(Color32::from_rgb(254, 240, 138)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            paint_icon(
+                                ui,
+                                IconKind::Warning,
+                                14.0,
+                                Color32::from_rgb(245, 158, 11),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Last restore didn't finish cleanly ({name})."
+                                ))
+                                .size(12.0)
+                                .color(Color32::from_rgb(254, 240, 138)),
+                            );
+                        },
+                        |ui| {
                             if ui.button("Dismiss").clicked() {
                                 match failsafe::dismiss_incomplete_restore(&latest_incomplete) {
                                     Ok(()) => {
@@ -609,41 +702,69 @@ impl PauseApp {
                                     }
                                 }
                             }
-                            if ui
-                                .add_enabled(!self.is_restoring, egui::Button::new("▶ Try Again"))
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                !self.is_restoring,
+                                IconButtonStyle {
+                                    icon: Some(IconKind::Play),
+                                    icon_size: 11.0,
+                                    text: "Try Again",
+                                    text_size: 12.0,
+                                    strong: true,
+                                    text_color: Color32::from_rgb(254, 240, 138),
+                                    fill: Color32::from_rgb(56, 38, 18),
+                                    hover_fill: Color32::from_rgb(72, 48, 22),
+                                    stroke: Stroke::new(1.0, Color32::from_rgb(245, 158, 11)),
+                                    padding: Margin::symmetric(10, 5),
+                                    min_size: Vec2::ZERO,
+                                },
+                            )
+                            .clicked()
                             {
                                 self.trigger_restore(latest_incomplete);
                             }
-                        });
-                    });
+                        },
+                    );
                 });
             ui.add_space(10.0);
         }
     }
 
-    fn tab_button(&mut self, ui: &mut egui::Ui, tab: Tab, label: &str) {
+    fn tab_button(&mut self, ui: &mut egui::Ui, tab: Tab, icon: IconKind, label: &str) {
         let is_active = self.active_tab == tab;
-        let text = RichText::new(label).size(13.0).color(if is_active {
-            Color32::from_rgb(20, 184, 166)
+        let color = if is_active {
+            Color32::from_rgb(45, 212, 191)
         } else {
-            Color32::from_rgb(160, 170, 185)
-        });
+            Color32::from_rgb(165, 175, 190)
+        };
 
-        let btn = egui::Button::new(text)
-            .fill(if is_active {
-                Color32::from_rgb(24, 34, 40)
-            } else {
-                Color32::TRANSPARENT
-            })
-            .stroke(if is_active {
-                Stroke::new(1.0, Color32::from_rgb(20, 184, 166))
-            } else {
-                Stroke::NONE
-            })
-            .corner_radius(CornerRadius::same(6));
+        let resp = icon_button(
+            ui,
+            true,
+            IconButtonStyle {
+                icon: Some(icon),
+                icon_size: 14.0,
+                text: label,
+                text_size: 13.0,
+                strong: is_active,
+                text_color: color,
+                fill: if is_active {
+                    Color32::from_rgb(22, 34, 40)
+                } else {
+                    Color32::TRANSPARENT
+                },
+                hover_fill: Color32::from_rgb(28, 34, 44),
+                stroke: if is_active {
+                    Stroke::new(1.0, Color32::from_rgb(20, 184, 166))
+                } else {
+                    Stroke::NONE
+                },
+                padding: Margin::symmetric(11, 6),
+                min_size: Vec2::ZERO,
+            },
+        );
 
-        if ui.add(btn).clicked() {
+        if resp.clicked() {
             self.active_tab = tab;
             if tab == Tab::LiveDesktops && self.live_windows.is_none() {
                 self.trigger_live_refresh();
@@ -652,13 +773,31 @@ impl PauseApp {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 📸 Snapshots Tab
+    // Snapshots Tab
     // ─────────────────────────────────────────────────────────────
     fn render_snapshots_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Saved Desktop Snapshots").size(18.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("🔄 Refresh List").clicked() {
+                if icon_button(
+                    ui,
+                    true,
+                    IconButtonStyle {
+                        icon: Some(IconKind::Refresh),
+                        icon_size: 13.0,
+                        text: "Refresh List",
+                        text_size: 12.0,
+                        strong: false,
+                        text_color: Color32::from_rgb(220, 226, 235),
+                        fill: Color32::from_rgb(28, 33, 42),
+                        hover_fill: Color32::from_rgb(38, 45, 56),
+                        stroke: Stroke::new(1.0, Color32::from_rgb(50, 58, 72)),
+                        padding: Margin::symmetric(10, 5),
+                        min_size: Vec2::ZERO,
+                    },
+                )
+                .clicked()
+                {
                     self.refresh_sessions();
                     self.set_status(StatusKind::Info, "Refreshed snapshot list");
                 }
@@ -673,23 +812,23 @@ impl PauseApp {
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Tip: Save unsaved edits before capturing. Incognito/private tabs are never captured.",
+                "Click any snapshot card to inspect its windows, or save unsaved edits before capturing. Incognito/private tabs are never captured.",
             )
-            .size(11.0)
+            .size(11.5)
             .color(Color32::from_rgb(130, 140, 155)),
         );
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         if self.sessions.is_empty() {
             Frame::new()
                 .fill(Color32::from_rgb(24, 28, 35))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 55)))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(24, 32))
+                .inner_margin(Margin::symmetric(24, 36))
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("📸").size(36.0));
-                        ui.add_space(8.0);
+                        paint_icon(ui, IconKind::Camera, 36.0, Color32::from_rgb(20, 184, 166));
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new("No Session Snapshots Yet")
                                 .size(16.0)
@@ -704,17 +843,26 @@ impl PauseApp {
                             .size(13.0)
                             .color(Color32::from_rgb(140, 150, 165)),
                         );
-                        ui.add_space(14.0);
-                        let btn = egui::Button::new(
-                            RichText::new("📸 Take First Snapshot")
-                                .size(13.0)
-                                .color(Color32::BLACK)
-                                .strong(),
+                        ui.add_space(16.0);
+                        if icon_button(
+                            ui,
+                            !self.is_capturing,
+                            IconButtonStyle {
+                                icon: Some(IconKind::Camera),
+                                icon_size: 16.0,
+                                text: "Take First Snapshot",
+                                text_size: 14.0,
+                                strong: true,
+                                text_color: Color32::from_rgb(10, 20, 20),
+                                fill: Color32::from_rgb(20, 184, 166),
+                                hover_fill: Color32::from_rgb(45, 212, 191),
+                                stroke: Stroke::NONE,
+                                padding: Margin::symmetric(18, 10),
+                                min_size: Vec2::new(190.0, 38.0),
+                            },
                         )
-                        .fill(Color32::from_rgb(20, 184, 166))
-                        .corner_radius(CornerRadius::same(6));
-
-                        if ui.add(btn).clicked() {
+                        .clicked()
+                        {
                             self.trigger_snapshot();
                         }
                     });
@@ -724,11 +872,11 @@ impl PauseApp {
 
         let available_height = ui.available_height();
         let total_width = ui.available_width();
-        let max_list = (total_width - 260.0).max(180.0);
-        let list_width = (total_width * 0.45).min(max_list).clamp(180.0, 480.0);
+        let max_list = (total_width - 280.0).max(200.0);
+        let list_width = (total_width * 0.42).min(max_list).clamp(220.0, 440.0);
 
         ui.horizontal(|ui| {
-            // Left list of session cards
+            // Left list of clickable session cards
             ui.allocate_ui_with_layout(
                 Vec2::new(list_width, available_height),
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -744,80 +892,134 @@ impl PauseApp {
                             for meta in &self.sessions {
                                 let is_selected =
                                     self.selected_session_path.as_ref() == Some(&meta.path);
+                                let hover_id = ui.make_persistent_id(("card_hover", &meta.filename));
+                                let was_hovered =
+                                    ui.data(|d| d.get_temp::<bool>(hover_id).unwrap_or(false));
 
-                                Frame::new()
+                                let mut child_interacted = false;
+
+                                let frame_resp = Frame::new()
                                     .fill(if is_selected {
-                                        Color32::from_rgb(28, 38, 45)
+                                        Color32::from_rgb(24, 36, 42)
+                                    } else if was_hovered {
+                                        Color32::from_rgb(28, 33, 41)
                                     } else {
-                                        Color32::from_rgb(24, 28, 34)
+                                        Color32::from_rgb(23, 27, 33)
                                     })
                                     .stroke(Stroke::new(
-                                        1.0,
+                                        if is_selected { 1.4 } else { 1.0 },
                                         if is_selected {
                                             Color32::from_rgb(20, 184, 166)
+                                        } else if was_hovered {
+                                            Color32::from_rgb(64, 78, 96)
                                         } else {
                                             Color32::from_rgb(38, 44, 54)
                                         },
                                     ))
                                     .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(14, 10))
+                                    .inner_margin(Margin::symmetric(14, 11))
                                     .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(&meta.label).size(14.0).strong(),
-                                            );
-                                        });
+                                        egui::Sides::new().shrink_left().show(
+                                            ui,
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(&meta.timestamp_display)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                );
+                                            },
+                                            |ui| {
+                                                render_trigger_badge(ui, meta.trigger_name);
+                                            },
+                                        );
 
                                         ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(&meta.filename)
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgb(120, 130, 145)),
-                                            );
-                                        });
+                                        ui.label(
+                                            RichText::new(&meta.filename)
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(118, 128, 145)),
+                                        );
 
                                         ui.add_space(8.0);
                                         ui.horizontal(|ui| {
-                                            let r_btn = egui::Button::new(
-                                                RichText::new("▶ Restore")
-                                                    .size(12.0)
-                                                    .color(Color32::from_rgb(20, 184, 166))
-                                                    .strong(),
-                                            )
-                                            .fill(Color32::from_rgb(20, 34, 38));
-
-                                            if ui.add_enabled(!self.is_restoring, r_btn).clicked() {
-                                                restore_target = Some(meta.path.clone());
+                                            let r_resp = icon_button(
+                                                ui,
+                                                !self.is_restoring,
+                                                IconButtonStyle {
+                                                    icon: Some(IconKind::Play),
+                                                    icon_size: 11.0,
+                                                    text: "Restore",
+                                                    text_size: 12.0,
+                                                    strong: true,
+                                                    text_color: Color32::from_rgb(45, 212, 191),
+                                                    fill: Color32::from_rgb(20, 36, 40),
+                                                    hover_fill: Color32::from_rgb(26, 48, 52),
+                                                    stroke: Stroke::new(
+                                                        1.0,
+                                                        Color32::from_rgb(26, 80, 78),
+                                                    ),
+                                                    padding: Margin::symmetric(10, 4),
+                                                    min_size: Vec2::ZERO,
+                                                },
+                                            );
+                                            if r_resp.hovered() || r_resp.clicked() {
+                                                child_interacted = true;
                                             }
-
-                                            if ui
-                                                .button(RichText::new("🔍 Inspect").size(12.0))
-                                                .clicked()
-                                            {
-                                                inspect_target = Some(meta.path.clone());
+                                            if r_resp.clicked() {
+                                                restore_target = Some(meta.path.clone());
                                             }
 
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui
-                                                        .button(
-                                                            RichText::new("🗑")
-                                                                .size(12.0)
-                                                                .color(Color32::from_rgb(
-                                                                    239, 68, 68,
-                                                                )),
-                                                        )
-                                                        .on_hover_text("Delete snapshot")
-                                                        .clicked()
-                                                    {
+                                                    let d_resp = icon_button(
+                                                        ui,
+                                                        true,
+                                                        IconButtonStyle {
+                                                            icon: Some(IconKind::Trash),
+                                                            icon_size: 13.0,
+                                                            text: "",
+                                                            text_size: 12.0,
+                                                            strong: false,
+                                                            text_color: Color32::from_rgb(
+                                                                239, 100, 100,
+                                                            ),
+                                                            fill: Color32::from_rgb(36, 24, 28),
+                                                            hover_fill: Color32::from_rgb(
+                                                                62, 28, 34,
+                                                            ),
+                                                            stroke: Stroke::new(
+                                                                1.0,
+                                                                Color32::from_rgb(72, 36, 42),
+                                                            ),
+                                                            padding: Margin::symmetric(7, 4),
+                                                            min_size: Vec2::ZERO,
+                                                        },
+                                                    )
+                                                    .on_hover_text("Delete snapshot");
+                                                    if d_resp.hovered() || d_resp.clicked() {
+                                                        child_interacted = true;
+                                                    }
+                                                    if d_resp.clicked() {
                                                         delete_target = Some(meta.path.clone());
                                                     }
                                                 },
                                             );
                                         });
                                     });
+
+                                let card_rect = frame_resp.response.rect;
+                                let pointer_in_card = ui.rect_contains_pointer(card_rect);
+                                let card_hovered = pointer_in_card && !child_interacted;
+                                ui.data_mut(|d| d.insert_temp(hover_id, card_hovered));
+
+                                if card_hovered {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    if ui.input(|i| i.pointer.primary_clicked()) {
+                                        inspect_target = Some(meta.path.clone());
+                                    }
+                                }
 
                                 ui.add_space(8.0);
                             }
@@ -844,42 +1046,53 @@ impl PauseApp {
                 |ui| {
                     let mut restore_session_path = None;
                     if let Some(snap) = &self.selected_session {
-                        ui.horizontal(|ui| {
-                            ui.heading(RichText::new("Session Details").size(16.0).strong());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if let Some(path) = &self.selected_session_path {
-                                        let btn = egui::Button::new(
-                                            RichText::new("▶ Restore This Session")
-                                                .size(13.0)
-                                                .strong()
-                                                .color(Color32::BLACK),
-                                        )
-                                        .fill(Color32::from_rgb(20, 184, 166))
-                                        .corner_radius(CornerRadius::same(6));
-
-                                        if ui.add_enabled(!self.is_restoring, btn).clicked() {
-                                            restore_session_path = Some(path.clone());
-                                        }
+                        egui::Sides::new().shrink_left().show(
+                            ui,
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.heading(RichText::new("Session Details").size(16.0).strong());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Captured: {} · Trigger: {} · Schema v{}",
+                                            snap.captured_at.format("%Y-%m-%d %H:%M:%S"),
+                                            snap.trigger.label(),
+                                            snap.schema_version
+                                        ))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(140, 150, 165)),
+                                    );
+                                });
+                            },
+                            |ui| {
+                                if let Some(path) = &self.selected_session_path {
+                                    if icon_button(
+                                        ui,
+                                        !self.is_restoring,
+                                        IconButtonStyle {
+                                            icon: Some(IconKind::Play),
+                                            icon_size: 13.0,
+                                            text: if self.is_restoring {
+                                                "Restoring..."
+                                            } else {
+                                                "Restore This Session"
+                                            },
+                                            text_size: 13.0,
+                                            strong: true,
+                                            text_color: Color32::from_rgb(10, 20, 20),
+                                            fill: Color32::from_rgb(20, 184, 166),
+                                            hover_fill: Color32::from_rgb(45, 212, 191),
+                                            stroke: Stroke::NONE,
+                                            padding: Margin::symmetric(14, 7),
+                                            min_size: Vec2::new(155.0, 32.0),
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        restore_session_path = Some(path.clone());
                                     }
-                                },
-                            );
-                        });
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Captured: {} · Trigger: {:?} · Schema v{}",
-                                    snap.captured_at.format("%Y-%m-%d %H:%M:%S"),
-                                    snap.trigger,
-                                    snap.schema_version
-                                ))
-                                .size(11.0)
-                                .color(Color32::from_rgb(140, 150, 165)),
-                            );
-                        });
+                                }
+                            },
+                        );
 
                         ui.add_space(10.0);
 
@@ -892,16 +1105,23 @@ impl PauseApp {
                     } else {
                         ui.vertical_centered(|ui| {
                             ui.add_space(60.0);
-                            ui.label(
-                                RichText::new("👈 Select a Snapshot")
-                                    .size(16.0)
-                                    .color(Color32::from_rgb(130, 140, 155)),
+                            paint_icon(
+                                ui,
+                                IconKind::Desktop,
+                                32.0,
+                                Color32::from_rgb(90, 102, 120),
                             );
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                             ui.label(
-                                RichText::new("Click 'Inspect' on any session from the list to view its open windows, virtual desktop assignments, and browser tabs.")
+                                RichText::new("Select a Snapshot")
+                                    .size(16.0)
+                                    .color(Color32::from_rgb(150, 160, 175)),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Click any session card on the left to view its open windows, virtual desktop assignments, and browser tabs.")
                                     .size(12.0)
-                                    .color(Color32::from_rgb(100, 110, 125)),
+                                    .color(Color32::from_rgb(105, 115, 130)),
                             );
                         });
                     }
@@ -931,11 +1151,10 @@ impl PauseApp {
             self.metric_chip(ui, "Status", status_str);
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        let mut by_desktop: std::collections::HashMap<String, Vec<&WindowEntry>> =
-            std::collections::HashMap::new();
-
+        // BTreeMap ensures deterministic iteration order across frames (prevents UI flicker).
+        let mut by_desktop: BTreeMap<String, Vec<&WindowEntry>> = BTreeMap::new();
         for w in &snap.windows {
             by_desktop
                 .entry(w.desktop_id.clone())
@@ -957,7 +1176,12 @@ impl PauseApp {
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("🪟").size(14.0));
+                        paint_icon(
+                            ui,
+                            IconKind::Desktop,
+                            14.0,
+                            Color32::from_rgb(45, 212, 191),
+                        );
                         ui.label(RichText::new(&desktop_name).size(14.0).strong());
                         ui.label(
                             RichText::new(format!("({} windows)", windows.len()))
@@ -980,17 +1204,31 @@ impl PauseApp {
             if windows.is_empty() {
                 continue;
             }
+            let group_label = if desktop_id == "unknown" || desktop_id.starts_with("00000000") {
+                "Unassigned / System Windows".to_string()
+            } else {
+                format!("Other Windows ({desktop_id})")
+            };
             Frame::new()
                 .fill(Color32::from_rgb(22, 26, 32))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 55)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("Other Windows ({desktop_id})"))
-                            .size(13.0)
-                            .strong(),
-                    );
+                    ui.horizontal(|ui| {
+                        paint_icon(
+                            ui,
+                            IconKind::Desktop,
+                            14.0,
+                            Color32::from_rgb(130, 140, 155),
+                        );
+                        ui.label(RichText::new(group_label).size(13.0).strong());
+                        ui.label(
+                            RichText::new(format!("({} windows)", windows.len()))
+                                .size(11.0)
+                                .color(Color32::from_rgb(130, 140, 155)),
+                        );
+                    });
                     ui.add_space(4.0);
                     for w in windows {
                         self.render_window_row(ui, w);
@@ -1024,45 +1262,45 @@ impl PauseApp {
     }
 
     fn render_window_row(&self, ui: &mut egui::Ui, w: &WindowEntry) {
-        ui.horizontal(|ui| {
-            let icon = match &w.app_kind {
-                AppKind::Browser { flavor, .. } => match flavor {
-                    crate::model::BrowserFlavor::Chrome => "🌐 Chrome",
-                    crate::model::BrowserFlavor::Brave => "🦁 Brave",
-                    crate::model::BrowserFlavor::Edge => "🌐 Edge",
-                    _ => "🌐 Browser",
-                },
-                AppKind::VSCode => "💻 VSCode",
-                AppKind::WindowsTerminal => "📟 Terminal",
-                AppKind::EditorWithFile => "📝 Editor",
-                AppKind::Generic => "🪟 App",
-            };
+        let (app_label, badge_bg, badge_fg) = app_badge_style(w);
 
-            ui.label(
-                RichText::new(icon)
-                    .size(11.0)
-                    .color(Color32::from_rgb(120, 180, 200)),
-            );
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                Frame::new()
+                    .fill(badge_bg)
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(app_label).size(10.5).strong().color(badge_fg));
+                    });
 
-            ui.add(egui::Label::new(RichText::new(&w.title).size(12.0).strong()).truncate());
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&w.title)
+                            .size(12.5)
+                            .color(Color32::from_rgb(225, 230, 238)),
+                    )
+                    .truncate(),
+                );
+            },
+            |ui| {
                 ui.label(
                     RichText::new(format!("{:?}", w.placement))
-                        .size(10.0)
-                        .color(Color32::from_rgb(110, 120, 135)),
+                        .size(10.5)
+                        .color(Color32::from_rgb(115, 125, 140)),
                 );
-            });
-        });
+            },
+        );
 
         if let Some(file) = &w.open_file {
             ui.horizontal(|ui| {
-                ui.add_space(20.0);
+                ui.add_space(16.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("📄 Open File: {file}"))
+                        RichText::new(format!("Open File: {file}"))
                             .size(11.0)
-                            .color(Color32::from_rgb(140, 180, 160)),
+                            .color(Color32::from_rgb(140, 185, 165)),
                     )
                     .truncate(),
                 );
@@ -1071,47 +1309,61 @@ impl PauseApp {
 
         if let Some(tabs) = &w.browser_tabs {
             ui.horizontal(|ui| {
-                ui.add_space(20.0);
+                ui.add_space(16.0);
                 ui.label(
-                    RichText::new(format!("📑 {} tabs captured via CDP", tabs.len()))
+                    RichText::new(format!("{} tabs captured via CDP", tabs.len()))
                         .size(11.0)
-                        .color(Color32::from_rgb(120, 160, 210)),
+                        .color(Color32::from_rgb(120, 165, 215)),
                 );
             });
         }
 
-        ui.add_space(2.0);
+        ui.add_space(3.0);
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 🪟 Live Desktops Tab
+    // Live Desktops Tab
     // ─────────────────────────────────────────────────────────────
     fn render_live_desktops_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("Live Desktop Inspector").size(18.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn_text = if self.is_refreshing_live {
-                    "⏳ Scanning..."
-                } else {
-                    "🔄 Refresh Live State"
-                };
-
-                let btn = egui::Button::new(RichText::new(btn_text).size(12.0).strong())
-                    .fill(Color32::from_rgb(26, 36, 44))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(20, 184, 166)))
-                    .corner_radius(CornerRadius::same(6));
-
-                if ui.add_enabled(!self.is_refreshing_live, btn).clicked() {
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.heading(RichText::new("Live Desktop Inspector").size(18.0).strong());
+                    ui.label(
+                        RichText::new("Real-time preview of open windows and Windows 11 Task View virtual desktop assignments.")
+                            .size(12.0)
+                            .color(Color32::from_rgb(140, 150, 165)),
+                    );
+                });
+            },
+            |ui| {
+                if icon_button(
+                    ui,
+                    !self.is_refreshing_live,
+                    IconButtonStyle {
+                        icon: Some(IconKind::Refresh),
+                        icon_size: 13.0,
+                        text: if self.is_refreshing_live {
+                            "Scanning..."
+                        } else {
+                            "Refresh Live State"
+                        },
+                        text_size: 12.5,
+                        strong: true,
+                        text_color: Color32::from_rgb(230, 240, 240),
+                        fill: Color32::from_rgb(24, 34, 42),
+                        hover_fill: Color32::from_rgb(32, 46, 56),
+                        stroke: Stroke::new(1.0, Color32::from_rgb(20, 184, 166)),
+                        padding: Margin::symmetric(12, 6),
+                        min_size: Vec2::ZERO,
+                    },
+                )
+                .clicked()
+                {
                     self.trigger_live_refresh();
                 }
-            });
-        });
-
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Real-time preview of open windows and Windows 11 Task View virtual desktop assignments.")
-                .size(12.0)
-                .color(Color32::from_rgb(140, 150, 165)),
+            },
         );
 
         ui.add_space(14.0);
@@ -1121,9 +1373,7 @@ impl PauseApp {
                 .id_salt("live_desktops_scroll")
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    let mut by_desktop: std::collections::HashMap<String, Vec<&WindowEntry>> =
-                        std::collections::HashMap::new();
-
+                    let mut by_desktop: BTreeMap<String, Vec<&WindowEntry>> = BTreeMap::new();
                     for w in windows {
                         by_desktop
                             .entry(w.desktop_id.clone())
@@ -1144,30 +1394,35 @@ impl PauseApp {
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(16, 12))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("🪟").size(16.0));
-                                    ui.label(
-                                        RichText::new(&dname)
-                                            .size(15.0)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("GUID: {}", vd.id))
-                                            .size(10.0)
-                                            .color(Color32::from_rgb(100, 110, 125)),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{} open windows", wins.len()))
-                                                    .size(12.0)
-                                                    .color(Color32::from_rgb(45, 212, 191)),
-                                            );
-                                        },
-                                    );
-                                });
+                                egui::Sides::new().shrink_left().show(
+                                    ui,
+                                    |ui| {
+                                        paint_icon(
+                                            ui,
+                                            IconKind::Desktop,
+                                            16.0,
+                                            Color32::from_rgb(45, 212, 191),
+                                        );
+                                        ui.label(
+                                            RichText::new(&dname)
+                                                .size(15.0)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("GUID: {}", vd.id))
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(100, 110, 125)),
+                                        );
+                                    },
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} open windows", wins.len()))
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(45, 212, 191)),
+                                        );
+                                    },
+                                );
 
                                 ui.add_space(8.0);
 
@@ -1183,17 +1438,19 @@ impl PauseApp {
                         if wins.is_empty() {
                             continue;
                         }
+                        let group_label =
+                            if desktop_id == "unknown" || desktop_id.starts_with("00000000") {
+                                "Unassigned / System Windows".to_string()
+                            } else {
+                                format!("Other Desktop: {desktop_id}")
+                            };
                         Frame::new()
                             .fill(Color32::from_rgb(24, 28, 35))
                             .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(16, 12))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("Other Desktop: {desktop_id}"))
-                                        .size(14.0)
-                                        .strong(),
-                                );
+                                ui.label(RichText::new(group_label).size(14.0).strong());
                                 ui.add_space(6.0);
                                 for w in wins {
                                     self.render_window_row(ui, w);
@@ -1211,7 +1468,7 @@ impl PauseApp {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // ⚙️ Settings Tab
+    // Settings Tab
     // ─────────────────────────────────────────────────────────────
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading(RichText::new("Application Settings").size(18.0).strong());
@@ -1283,11 +1540,20 @@ impl PauseApp {
                         {
                             should_save = true;
                         }
-                        ui.label(
-                            RichText::new("  ⚠️ Sleep is meant to be instant. This adds a delay before entering low-power mode.")
-                                .size(11.0)
-                                .color(Color32::from_rgb(245, 158, 11)),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            paint_icon(
+                                ui,
+                                IconKind::Warning,
+                                12.0,
+                                Color32::from_rgb(245, 158, 11),
+                            );
+                            ui.label(
+                                RichText::new("Sleep is meant to be instant. This adds a delay before entering low-power mode.")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(245, 158, 11)),
+                            );
+                        });
 
                         ui.add_space(10.0);
 
@@ -1378,12 +1644,49 @@ impl PauseApp {
                         ui.add_space(8.0);
 
                         ui.horizontal(|ui| {
-                            if ui.button("📂 Open Sessions Directory").clicked() {
+                            if icon_button(
+                                ui,
+                                true,
+                                IconButtonStyle {
+                                    icon: Some(IconKind::Folder),
+                                    icon_size: 13.0,
+                                    text: "Open Sessions Directory",
+                                    text_size: 12.0,
+                                    strong: false,
+                                    text_color: Color32::from_rgb(220, 228, 238),
+                                    fill: Color32::from_rgb(30, 35, 44),
+                                    hover_fill: Color32::from_rgb(40, 46, 58),
+                                    stroke: Stroke::new(1.0, Color32::from_rgb(52, 60, 74)),
+                                    padding: Margin::symmetric(10, 6),
+                                    min_size: Vec2::ZERO,
+                                },
+                            )
+                            .clicked()
+                            {
                                 let dir = sessions_dir();
                                 let _ = std::fs::create_dir_all(&dir);
                                 let _ = std::process::Command::new("explorer").arg(dir).spawn();
                             }
-                            if ui.button("📂 Open Config Directory").clicked() {
+
+                            if icon_button(
+                                ui,
+                                true,
+                                IconButtonStyle {
+                                    icon: Some(IconKind::Folder),
+                                    icon_size: 13.0,
+                                    text: "Open Config Directory",
+                                    text_size: 12.0,
+                                    strong: false,
+                                    text_color: Color32::from_rgb(220, 228, 238),
+                                    fill: Color32::from_rgb(30, 35, 44),
+                                    hover_fill: Color32::from_rgb(40, 46, 58),
+                                    stroke: Stroke::new(1.0, Color32::from_rgb(52, 60, 74)),
+                                    padding: Margin::symmetric(10, 6),
+                                    min_size: Vec2::ZERO,
+                                },
+                            )
+                            .clicked()
+                            {
                                 let dir = crate::config::data_dir();
                                 let _ = std::fs::create_dir_all(&dir);
                                 let _ = std::process::Command::new("explorer").arg(dir).spawn();
@@ -1398,7 +1701,7 @@ impl PauseApp {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 🛡️ Privacy & About Tab
+    // Privacy & About Tab
     // ─────────────────────────────────────────────────────────────
     fn render_privacy_tab(&self, ui: &mut egui::Ui) {
         ui.heading(RichText::new("Privacy & Offline Guarantee").size(18.0).strong());
@@ -1411,7 +1714,8 @@ impl PauseApp {
             .inner_margin(Margin::symmetric(20, 16))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("🔒").size(24.0));
+                    paint_icon(ui, IconKind::Shield, 26.0, Color32::from_rgb(45, 212, 191));
+                    ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("Zero Network Connection · 100% Private")
@@ -1469,6 +1773,161 @@ impl PauseApp {
     }
 }
 
+struct IconButtonStyle<'a> {
+    icon: Option<IconKind>,
+    icon_size: f32,
+    text: &'a str,
+    text_size: f32,
+    strong: bool,
+    text_color: Color32,
+    fill: Color32,
+    hover_fill: Color32,
+    stroke: Stroke,
+    padding: Margin,
+    min_size: Vec2,
+}
+
+fn icon_button(ui: &mut egui::Ui, enabled: bool, style: IconButtonStyle<'_>) -> egui::Response {
+    let font_id = egui::FontId::proportional(style.text_size);
+    let galley = if style.text.is_empty() {
+        None
+    } else {
+        let rt = if style.strong {
+            RichText::new(style.text).font(font_id.clone()).strong()
+        } else {
+            RichText::new(style.text).font(font_id.clone())
+        };
+        let mut job = egui::text::LayoutJob::default();
+        let _ = rt;
+        job.append(
+            style.text,
+            0.0,
+            egui::TextFormat {
+                font_id,
+                color: if enabled {
+                    style.text_color
+                } else {
+                    style.text_color.gamma_multiply(0.55)
+                },
+                ..Default::default()
+            },
+        );
+        Some(ui.fonts_mut(|f| f.layout_job(job)))
+    };
+
+    let icon_w = if style.icon.is_some() {
+        style.icon_size
+    } else {
+        0.0
+    };
+    let gap = if style.icon.is_some() && galley.is_some() {
+        6.0
+    } else {
+        0.0
+    };
+    let text_w = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+    let text_h = galley.as_ref().map(|g| g.size().y).unwrap_or(0.0);
+
+    let content_w = icon_w + gap + text_w;
+    let content_h = style.icon_size.max(text_h);
+    let desired = Vec2::new(
+        (content_w + style.padding.left as f32 + style.padding.right as f32).max(style.min_size.x),
+        (content_h + style.padding.top as f32 + style.padding.bottom as f32).max(style.min_size.y),
+    );
+
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let bg = if !enabled {
+            style.fill.gamma_multiply(0.75)
+        } else if resp.hovered() {
+            style.hover_fill
+        } else {
+            style.fill
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
+        if style.stroke != Stroke::NONE {
+            painter.rect_stroke(rect, CornerRadius::same(6), style.stroke, StrokeKind::Inside);
+        }
+
+        let fg = if enabled {
+            style.text_color
+        } else {
+            style.text_color.gamma_multiply(0.6)
+        };
+
+        let start_x = rect.center().x - content_w * 0.5;
+        if let Some(icon) = style.icon {
+            let icon_rect = Rect::from_center_size(
+                egui::Pos2::new(start_x + style.icon_size * 0.5, rect.center().y),
+                Vec2::splat(style.icon_size),
+            );
+            paint_icon_in_rect(painter, icon_rect, icon, fg);
+        }
+        if let Some(g) = galley {
+            let text_pos = egui::Pos2::new(
+                start_x + icon_w + gap,
+                rect.center().y - g.size().y * 0.5,
+            );
+            painter.galley(text_pos, g, fg);
+        }
+    }
+
+    resp
+}
+
+fn render_trigger_badge(ui: &mut egui::Ui, trigger_name: &str) {
+    let (bg, fg) = match trigger_name {
+        "Shutdown" => (Color32::from_rgb(42, 30, 18), Color32::from_rgb(245, 175, 65)),
+        "Sleep" => (Color32::from_rgb(24, 30, 48), Color32::from_rgb(125, 165, 245)),
+        "Hibernate" => (Color32::from_rgb(20, 36, 46), Color32::from_rgb(100, 210, 235)),
+        _ => (Color32::from_rgb(22, 38, 38), Color32::from_rgb(45, 212, 191)),
+    };
+    Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(trigger_name).size(10.5).strong().color(fg));
+        });
+}
+
+fn app_badge_style(w: &WindowEntry) -> (&'static str, Color32, Color32) {
+    let exe_lower = Path::new(&w.exe_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match &w.app_kind {
+        AppKind::Browser { flavor, .. } => match flavor {
+            BrowserFlavor::Chrome => ("Chrome", Color32::from_rgb(26, 38, 56), Color32::from_rgb(120, 180, 250)),
+            BrowserFlavor::Brave => ("Brave", Color32::from_rgb(52, 28, 22), Color32::from_rgb(251, 146, 80)),
+            BrowserFlavor::Edge => ("Edge", Color32::from_rgb(20, 42, 48), Color32::from_rgb(80, 205, 225)),
+            BrowserFlavor::Other => ("Browser", Color32::from_rgb(28, 36, 48), Color32::from_rgb(160, 185, 220)),
+        },
+        AppKind::VSCode => ("VSCode", Color32::from_rgb(22, 38, 58), Color32::from_rgb(96, 175, 250)),
+        AppKind::WindowsTerminal => ("Terminal", Color32::from_rgb(32, 34, 42), Color32::from_rgb(200, 210, 225)),
+        AppKind::EditorWithFile => ("Editor", Color32::from_rgb(36, 30, 50), Color32::from_rgb(190, 155, 245)),
+        AppKind::Generic => match exe_lower.as_str() {
+            "firefox.exe" => ("Firefox", Color32::from_rgb(54, 30, 20), Color32::from_rgb(255, 150, 75)),
+            "explorer.exe" => ("Explorer", Color32::from_rgb(46, 38, 20), Color32::from_rgb(245, 195, 75)),
+            "antigravity.exe" => ("Antigravity", Color32::from_rgb(20, 42, 42), Color32::from_rgb(75, 220, 200)),
+            _ => ("App", Color32::from_rgb(32, 36, 44), Color32::from_rgb(165, 178, 198)),
+        },
+    }
+}
+
 fn parse_opt_port(s: &str) -> Result<Option<u16>, ()> {
     let t = s.trim();
     if t.is_empty() {
@@ -1490,8 +1949,8 @@ pub fn run_gui(
 ) -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([940.0, 620.0])
-            .with_min_inner_size([760.0, 480.0])
+            .with_inner_size([960.0, 640.0])
+            .with_min_inner_size([780.0, 500.0])
             .with_title("Pause — Windows Session Snapshot"),
         ..Default::default()
     };
