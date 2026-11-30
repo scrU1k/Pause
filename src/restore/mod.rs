@@ -29,14 +29,31 @@ pub async fn restore_session(
         warn!("Could not write restore sentinel: {e}");
     }
 
+    // Pre-scan which `(flavor, port)` pairs already have a primary entry carrying CDP tabs.
+    // Because we iterate back-to-front (`.rev()`), secondary entries (`browser_tabs: None`)
+    // would otherwise be visited BEFORE the primary entry and trigger duplicate launches!
+    let cdp_ports_with_tabs: HashSet<(String, u16)> = snap
+        .windows
+        .iter()
+        .filter_map(|w| match &w.app_kind {
+            AppKind::Browser {
+                cdp_port: Some(port),
+                flavor,
+            } if w.browser_tabs.as_ref().is_some_and(|t| !t.is_empty()) => {
+                Some((format!("{flavor:?}"), *port))
+            }
+            _ => None,
+        })
+        .collect();
+
     let total = snap.windows.len();
     let mut failed: Vec<String> = Vec::new();
-    let mut restored_cdp_ports: HashSet<u16> = HashSet::new();
+    let mut restored_cdp_ports: HashSet<(String, u16)> = HashSet::new();
 
     // Restore back-to-front so the captured frontmost window remains on top (Z-order).
     for entry in snap.windows.iter().rev() {
         let label = entry.title.clone();
-        match restore_one(entry, &mut restored_cdp_ports).await {
+        match restore_one(entry, &cdp_ports_with_tabs, &mut restored_cdp_ports).await {
             Ok(_) => {
                 info!("  restored: {label}");
             }
@@ -74,11 +91,19 @@ pub async fn restore_session(
 /// Restore a single window entry.
 async fn restore_one(
     entry: &WindowEntry,
-    restored_cdp_ports: &mut HashSet<u16>,
+    cdp_ports_with_tabs: &HashSet<(String, u16)>,
+    restored_cdp_ports: &mut HashSet<(String, u16)>,
 ) -> anyhow::Result<()> {
     match &entry.app_kind {
-        AppKind::Browser { cdp_port, .. } => {
-            restore_browser(entry, *cdp_port, restored_cdp_ports).await
+        AppKind::Browser { cdp_port, flavor } => {
+            restore_browser(
+                entry,
+                *cdp_port,
+                &format!("{flavor:?}"),
+                cdp_ports_with_tabs,
+                restored_cdp_ports,
+            )
+            .await
         }
         _ => {
             let hwnd = launcher::launch_and_wait(entry, std::time::Duration::from_secs(10)).await?;
@@ -92,22 +117,25 @@ async fn restore_one(
 }
 
 /// Restore a browser: open tabs via verified CDP if the browser is running,
-/// otherwise launch with URLs + preserved profile args, or launch bare exe when no tabs captured.
+/// otherwise launch with URLs + preserved profile args and apply layout/desktop,
+/// or launch bare exe when no tabs were captured.
 async fn restore_browser(
     entry: &WindowEntry,
     cdp_port: Option<u16>,
-    restored_cdp_ports: &mut HashSet<u16>,
+    flavor_key: &str,
+    cdp_ports_with_tabs: &HashSet<(String, u16)>,
+    restored_cdp_ports: &mut HashSet<(String, u16)>,
 ) -> anyhow::Result<()> {
     let tabs = match &entry.browser_tabs {
         Some(t) if !t.is_empty() => t,
         _ => {
-            // Secondary browser window (deduplicated) or captured without CDP.
+            // Skip secondary window entries covered by a primary CDP-tab entry on the same browser.
             if let Some(port) = cdp_port {
-                if restored_cdp_ports.contains(&port) {
+                let key = (flavor_key.to_string(), port);
+                if cdp_ports_with_tabs.contains(&key) || restored_cdp_ports.contains(&key) {
                     return Ok(());
                 }
             }
-            // No CDP tabs available — still launch the browser executable with its args.
             let hwnd = launcher::launch_and_wait(entry, std::time::Duration::from_secs(10)).await?;
             layout::restore_window_layout(hwnd, entry)?;
             if let Err(e) = desktops::restore_desktop(hwnd, &entry.desktop_id) {
@@ -120,7 +148,8 @@ async fn restore_browser(
     let urls: Vec<String> = tabs.iter().map(restore_url).collect();
 
     if let Some(port) = cdp_port {
-        if !restored_cdp_ports.insert(port) {
+        let key = (flavor_key.to_string(), port);
+        if !restored_cdp_ports.insert(key) {
             return Ok(());
         }
         match try_open_tabs_via_cdp(port, &urls).await {
@@ -135,14 +164,31 @@ async fn restore_browser(
     }
 
     info!("  launching browser with {} URLs", urls.len());
-    launcher::launch_browser(
+    let existing = launcher::snapshot_hwnds_for_exe(&entry.exe_path);
+    let pid = launcher::launch_browser(
         &entry.exe_path,
         &entry.cmdline_args,
         entry.working_dir.as_deref(),
         &urls,
         cdp_port,
     )?;
-    Ok(())
+
+    if let Some(hwnd) = launcher::wait_for_window(
+        &entry.exe_path,
+        pid,
+        &existing,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    {
+        layout::restore_window_layout(hwnd, entry)?;
+        if let Err(e) = desktops::restore_desktop(hwnd, &entry.desktop_id) {
+            warn!("  could not move browser to desktop {}: {e}", entry.desktop_id);
+        }
+        Ok(())
+    } else {
+        anyhow::bail!("Browser window did not appear within 10s")
+    }
 }
 
 /// Percent-encode unsafe/control characters so an arbitrary URL cannot break HTTP request lines.

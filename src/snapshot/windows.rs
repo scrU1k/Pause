@@ -345,6 +345,32 @@ struct UnicodeString32 {
     buffer: u32,
 }
 
+static NT_QUERY_INFO: std::sync::OnceLock<Option<NtQueryInfoFn>> = std::sync::OnceLock::new();
+
+fn nt_query_info_process() -> Option<NtQueryInfoFn> {
+    *NT_QUERY_INFO.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let proc_addr = GetProcAddress(ntdll, s!("NtQueryInformationProcess"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            NtQueryInfoFn,
+        >(proc_addr))
+    })
+}
+
+/// Resolve a potentially non-normalized `RTL_USER_PROCESS_PARAMETERS` buffer address.
+fn resolve_proc_param_ptr(params_addr: usize, flags: u32, raw_buf: usize) -> usize {
+    if raw_buf == 0 {
+        return 0;
+    }
+    // RTL_USER_PROC_PARAMS_NORMALIZED = 0x01; if unset, Buffer is an offset from params_addr.
+    if (flags & 1) == 0 && raw_buf < params_addr {
+        params_addr.saturating_add(raw_buf)
+    } else {
+        raw_buf
+    }
+}
+
 /// Read a process's command line and current working directory directly from its PEB.
 /// Returns `(None, None)` gracefully for elevated/protected processes.
 fn get_process_cmdline_and_cwd(pid: u32) -> (Option<Vec<String>>, Option<String>) {
@@ -354,13 +380,9 @@ fn get_process_cmdline_and_cwd(pid: u32) -> (Option<Vec<String>>, Option<String>
         };
         let handle = OwnedHandle(raw_handle);
 
-        let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
+        let Some(nt_query) = nt_query_info_process() else {
             return (None, None);
         };
-        let Some(proc_addr) = GetProcAddress(ntdll, s!("NtQueryInformationProcess")) else {
-            return (None, None);
-        };
-        let nt_query: NtQueryInfoFn = std::mem::transmute(proc_addr);
 
         // Check if target is 32-bit WoW64 (ProcessWow64Information = 26).
         let mut wow64_peb: usize = 0;
@@ -375,17 +397,24 @@ fn get_process_cmdline_and_cwd(pid: u32) -> (Option<Vec<String>>, Option<String>
 
         if status_wow >= 0 && wow64_peb != 0 {
             // 32-bit PEB layout: ProcessParameters @ 0x10;
-            // CurrentDirectory.DosPath @ 0x24; CommandLine @ 0x40.
+            // Flags @ 0x08; CurrentDirectory.DosPath @ 0x24; CommandLine @ 0x40.
             let Some(params_addr) = read_pod::<u32>(handle.0, wow64_peb + 0x10) else {
                 return (None, None);
             };
             if params_addr == 0 {
                 return (None, None);
             }
+            let flags = read_pod::<u32>(handle.0, params_addr as usize + 0x08).unwrap_or(1);
             let cwd = read_pod::<UnicodeString32>(handle.0, params_addr as usize + 0x24)
-                .and_then(|u| read_remote_utf16(handle.0, u.buffer as usize, u.length));
+                .and_then(|u| {
+                    let ptr = resolve_proc_param_ptr(params_addr as usize, flags, u.buffer as usize);
+                    read_remote_utf16(handle.0, ptr, u.length)
+                });
             let cmd = read_pod::<UnicodeString32>(handle.0, params_addr as usize + 0x40)
-                .and_then(|u| read_remote_utf16(handle.0, u.buffer as usize, u.length))
+                .and_then(|u| {
+                    let ptr = resolve_proc_param_ptr(params_addr as usize, flags, u.buffer as usize);
+                    read_remote_utf16(handle.0, ptr, u.length)
+                })
                 .map(|raw| split_win_cmdline(&raw));
             return (cmd, cwd);
         }
@@ -404,17 +433,24 @@ fn get_process_cmdline_and_cwd(pid: u32) -> (Option<Vec<String>>, Option<String>
         }
 
         // 64-bit PEB layout: ProcessParameters @ 0x20;
-        // CurrentDirectory.DosPath @ 0x38; CommandLine @ 0x70.
+        // Flags @ 0x08; CurrentDirectory.DosPath @ 0x38; CommandLine @ 0x70.
         let Some(params_addr) = read_pod::<u64>(handle.0, pbi.peb_base_address + 0x20) else {
             return (None, None);
         };
         if params_addr == 0 {
             return (None, None);
         }
+        let flags = read_pod::<u32>(handle.0, params_addr as usize + 0x08).unwrap_or(1);
         let cwd = read_pod::<UnicodeString64>(handle.0, params_addr as usize + 0x38)
-            .and_then(|u| read_remote_utf16(handle.0, u.buffer as usize, u.length));
+            .and_then(|u| {
+                let ptr = resolve_proc_param_ptr(params_addr as usize, flags, u.buffer as usize);
+                read_remote_utf16(handle.0, ptr, u.length)
+            });
         let cmd = read_pod::<UnicodeString64>(handle.0, params_addr as usize + 0x70)
-            .and_then(|u| read_remote_utf16(handle.0, u.buffer as usize, u.length))
+            .and_then(|u| {
+                let ptr = resolve_proc_param_ptr(params_addr as usize, flags, u.buffer as usize);
+                read_remote_utf16(handle.0, ptr, u.length)
+            })
             .map(|raw| split_win_cmdline(&raw));
 
         (cmd, cwd)

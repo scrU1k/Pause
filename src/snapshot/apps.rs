@@ -119,7 +119,11 @@ fn validate_title_candidate(candidate: &str, working_dir: Option<&str>) -> Optio
     }
     let p = Path::new(candidate);
     if p.is_absolute() {
-        return Some(candidate.to_string());
+        return if p.exists() {
+            Some(candidate.to_string())
+        } else {
+            None
+        };
     }
     // Resolve bare filename against working_dir only if the file actually exists there.
     if let Some(cwd) = working_dir {
@@ -161,11 +165,19 @@ pub fn looks_like_file(s: &str) -> bool {
 }
 
 fn decode_file_uri(uri: &str) -> String {
-    let raw = uri.strip_prefix("file:///").unwrap_or(uri);
-    percent_decode_str(raw).replace('/', "\\")
+    if let Some(raw) = uri.strip_prefix("file:///") {
+        percent_decode_str(raw).replace('/', "\\")
+    } else {
+        // Preserve non-file remote URIs (e.g., vscode-remote://wsl+ubuntu/...) verbatim.
+        uri.to_string()
+    }
 }
 
 fn encode_file_uri(path: &str) -> String {
+    // Preserve remote URIs verbatim rather than wrapping them in file:///.
+    if path.contains("://") {
+        return path.to_string();
+    }
     let normalized = path.replace('\\', "/");
     let mut out = String::from("file:///");
     for byte in normalized.as_bytes() {
@@ -276,6 +288,13 @@ mod tests {
         let uri = encode_file_uri(r"D:\My Projects\Pause App");
         assert_eq!(uri, "file:///D:/My%20Projects/Pause%20App");
         assert_eq!(decode_file_uri(&uri), r"D:\My Projects\Pause App");
+    }
+
+    #[test]
+    fn preserves_vscode_remote_uris() {
+        let remote = "vscode-remote://wsl+ubuntu/home/user/proj";
+        assert_eq!(decode_file_uri(remote), remote);
+        assert_eq!(encode_file_uri(remote), remote);
     }
 
     #[test]

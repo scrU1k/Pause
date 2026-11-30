@@ -52,11 +52,15 @@ pub fn restore_window_layout(hwnd: HWND, entry: &WindowEntry) -> anyhow::Result<
     unsafe {
         let move_res = match entry.placement {
             WindowPlacement::Maximized => {
+                // Restore first so a window initially launched maximized on Monitor 1
+                // can actually relocate to Monitor 2 before re-maximizing.
+                let _ = ShowWindow(hwnd, SW_RESTORE);
                 let res = MoveWindow(hwnd, x, y, w, h, false);
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                 res
             }
             WindowPlacement::Minimized => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
                 let res = MoveWindow(hwnd, x, y, w, h, false);
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 res

@@ -45,6 +45,28 @@ fn configured_port(flavor: &BrowserFlavor, cfg: &BrowserConfig) -> Option<u16> {
     }
 }
 
+fn extract_cdp_port_from_cmdline(args: &[String]) -> Option<u16> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--remote-debugging-port=") {
+            if let Ok(port) = val.trim().parse::<u16>() {
+                if port > 0 {
+                    return Some(port);
+                }
+            }
+        } else if arg == "--remote-debugging-port" {
+            if let Some(val) = iter.next() {
+                if let Ok(port) = val.trim().parse::<u16>() {
+                    if port > 0 {
+                        return Some(port);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn read_cdp_port(flavor: &BrowserFlavor) -> Option<u16> {
     for path in devtools_active_port_paths(flavor) {
         if let Ok(content) = std::fs::read_to_string(&path) {
@@ -122,10 +144,13 @@ pub async fn local_http_request(
         anyhow::bail!("CDP HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} bytes");
     }
 
-    let text = String::from_utf8_lossy(&raw);
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| anyhow::anyhow!("Malformed HTTP response from 127.0.0.1:{port}"))?;
+
+    let headers = String::from_utf8_lossy(&raw[..split_pos]);
+    let body_bytes = &raw[split_pos + 4..];
 
     let status_line = headers.lines().next().unwrap_or("");
     let status_code = status_line
@@ -134,34 +159,39 @@ pub async fn local_http_request(
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| anyhow::anyhow!("Invalid HTTP status line: {status_line}"))?;
 
-    let is_chunked = headers
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let is_chunked = headers.lines().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.starts_with("transfer-encoding:") && low.contains("chunked")
+    });
 
     let decoded_body = if is_chunked {
-        decode_chunked_body(body)?
+        let decoded_bytes = decode_chunked_bytes(body_bytes)?;
+        String::from_utf8_lossy(&decoded_bytes).into_owned()
     } else {
-        body.to_string()
+        String::from_utf8_lossy(body_bytes).into_owned()
     };
 
     Ok((status_code, decoded_body))
 }
 
-fn decode_chunked_body(body: &str) -> anyhow::Result<String> {
-    let mut out = String::new();
-    let mut rest = body;
-    while let Some((size_line, after_size)) = rest.split_once("\r\n") {
+fn decode_chunked_bytes(mut rest: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_line = std::str::from_utf8(&rest[..pos])
+            .map_err(|_| anyhow::anyhow!("Non-UTF-8 chunk size line"))?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| anyhow::anyhow!("Invalid chunk size: {size_hex}"))?;
+        let after_size = &rest[pos + 2..];
         if size == 0 {
             break;
         }
         if after_size.len() < size {
             anyhow::bail!("Truncated chunked HTTP response");
         }
-        out.push_str(&after_size[..size]);
-        rest = after_size[size..].strip_prefix("\r\n").unwrap_or(&after_size[size..]);
+        out.extend_from_slice(&after_size[..size]);
+        let rem = &after_size[size..];
+        rest = rem.strip_prefix(b"\r\n").unwrap_or(rem);
     }
     Ok(out)
 }
@@ -201,7 +231,10 @@ fn is_youtube_watch_url(raw_url: &str) -> bool {
         host_no_port.as_str(),
         "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
     );
-    is_yt_host && path_and_q.starts_with("watch")
+    is_yt_host
+        && (path_and_q == "watch"
+            || path_and_q.starts_with("watch?")
+            || path_and_q.starts_with("watch/"))
 }
 
 /// Get `video.currentTime` from a YouTube tab via CDP Runtime.evaluate.
@@ -285,6 +318,7 @@ pub async fn attach_tabs(windows: &mut [WindowEntry], browser_cfg: &BrowserConfi
         };
 
         let port = match port_opt
+            .or_else(|| extract_cdp_port_from_cmdline(&entry.cmdline_args))
             .or_else(|| configured_port(&flavor, browser_cfg))
             .or_else(|| read_cdp_port(&flavor))
         {
@@ -295,14 +329,13 @@ pub async fn attach_tabs(windows: &mut [WindowEntry], browser_cfg: &BrowserConfi
             }
         };
 
-        if let AppKind::Browser { cdp_port, .. } = &mut entry.app_kind {
-            *cdp_port = Some(port);
-        }
-
         // CDP `/json` returns all tabs across all windows of that browser instance.
         // Attach tabs only to the first WindowEntry for each (flavor, port) pair.
         let key = (format!("{flavor:?}"), port);
         if !attached_ports.insert(key) {
+            if let AppKind::Browser { cdp_port, .. } = &mut entry.app_kind {
+                *cdp_port = Some(port);
+            }
             continue;
         }
 
@@ -313,6 +346,10 @@ pub async fn attach_tabs(windows: &mut [WindowEntry], browser_cfg: &BrowserConfi
                 continue;
             }
         };
+
+        if let AppKind::Browser { cdp_port, .. } = &mut entry.app_kind {
+            *cdp_port = Some(port);
+        }
 
         let page_targets: Vec<CdpTarget> = targets
             .into_iter()
@@ -436,8 +473,29 @@ mod tests {
     }
 
     #[test]
-    fn decode_chunked_body_works() {
-        let raw = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked_body(raw).unwrap(), "hello world");
+    fn decode_chunked_body_works_across_split_utf8() {
+        // Split a 4-byte emoji (🔥 = F0 9F 94 A5) across two chunks!
+        let raw = b"2\r\n\xF0\x9F\r\n2\r\n\x94\xA5\r\n0\r\n\r\n";
+        let decoded = decode_chunked_bytes(raw).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "🔥");
+    }
+
+    #[test]
+    fn extracts_cdp_port_from_cmdline_flags() {
+        assert_eq!(
+            extract_cdp_port_from_cmdline(&[
+                "chrome.exe".into(),
+                "--remote-debugging-port=9333".into(),
+            ]),
+            Some(9333)
+        );
+        assert_eq!(
+            extract_cdp_port_from_cmdline(&[
+                "chrome.exe".into(),
+                "--remote-debugging-port".into(),
+                "9444".into(),
+            ]),
+            Some(9444)
+        );
     }
 }

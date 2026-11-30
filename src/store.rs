@@ -40,11 +40,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         return Err(e);
     }
 
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
+    // Retry briefly on transient Windows AV/Explorer sharing/access violations.
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let code = e.raw_os_error().unwrap_or(0);
+                if (code == 5 || code == 32) && attempt < 3 {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    continue;
+                }
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+        }
     }
-    Ok(())
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(last_err.unwrap().into())
 }
 
 /// Save a snapshot to disk and rotate old sessions if over the limit.
@@ -62,11 +76,11 @@ pub fn save_snapshot_in_dir(
     let ts = snap.captured_at.format("%Y-%m-%d_%H-%M-%S");
     let slug = snap.trigger.slug();
 
-    // Avoid same-second filename collisions.
+    // Avoid same-second filename collisions with zero-padded suffix for chronological sorting.
     let mut path = dir.join(format!("{ts}_{slug}.json"));
     let mut suffix = 1usize;
     while path.exists() {
-        path = dir.join(format!("{ts}_{slug}_{suffix}.json"));
+        path = dir.join(format!("{ts}_{slug}_{suffix:02}.json"));
         suffix += 1;
     }
 
@@ -271,6 +285,25 @@ mod tests {
 
         let listed = list_sessions_in_dir(&dir);
         assert_eq!(listed.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_second_suffixes_sort_chronologically_past_nine() {
+        let dir = test_dir("collision_order");
+        let cfg = Config {
+            max_sessions: 20,
+            ..Default::default()
+        };
+        let snap = SessionSnapshot::new(SnapshotTrigger::Manual);
+        let mut paths = Vec::new();
+        for _ in 0..12 {
+            paths.push(save_snapshot_in_dir(&snap, &cfg, &dir).unwrap());
+        }
+        let listed = list_sessions_in_dir(&dir);
+        assert_eq!(listed.len(), 12);
+        assert_eq!(listed[0].path, paths[11]);
+        assert_eq!(listed[11].path, paths[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -37,7 +37,7 @@ impl Drop for OwnedHandle {
 
 /// Snapshot of currently visible HWNDs matching `exe_path` before launch,
 /// used to detect newly opened windows if the spawned launcher PID hands off.
-fn snapshot_hwnds_for_exe(exe_path: &str) -> HashSet<isize> {
+pub fn snapshot_hwnds_for_exe(exe_path: &str) -> HashSet<isize> {
     let target_name = Path::new(exe_path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -101,6 +101,38 @@ fn exe_basename_for_pid(pid: u32) -> Option<String> {
     }
 }
 
+/// Wait for either `pid` or any newly-appeared visible window matching `exe_path`.
+pub async fn wait_for_window(
+    exe_path: &str,
+    pid: u32,
+    existing: &HashSet<isize>,
+    timeout: Duration,
+) -> Option<HWND> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(hwnd) = find_window_for_pid(pid) {
+            return Some(hwnd);
+        }
+
+        if !is_pid_running(pid) || pid == 0 {
+            let current = snapshot_hwnds_for_exe(exe_path);
+            if let Some(&new_raw) = current.difference(existing).next() {
+                return Some(HWND(new_raw as *mut std::ffi::c_void));
+            }
+        } else {
+            // Even when a browser/single-instance process stays alive, check if a new window
+            // appeared on a worker/browser process.
+            let current = snapshot_hwnds_for_exe(exe_path);
+            if let Some(&new_raw) = current.difference(existing).next() {
+                return Some(HWND(new_raw as *mut std::ffi::c_void));
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    None
+}
+
 /// Launch an app and wait up to `timeout` for its window to appear.
 /// Returns `Err` if the process failed to start or no window appeared within `timeout`.
 pub async fn launch_and_wait(entry: &WindowEntry, timeout: Duration) -> anyhow::Result<HWND> {
@@ -108,22 +140,8 @@ pub async fn launch_and_wait(entry: &WindowEntry, timeout: Duration) -> anyhow::
     let existing = snapshot_hwnds_for_exe(&entry.exe_path);
     let pid = launch_process(&entry.exe_path, &args, entry.working_dir.as_deref())?;
 
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if let Some(hwnd) = find_window_for_pid(pid) {
-            return Ok(hwnd);
-        }
-
-        // If the spawned launcher/stub process already exited (single-instance handoff
-        // or Electron/Terminal stub), look for a newly created visible window of the same exe.
-        if !is_pid_running(pid) {
-            let current = snapshot_hwnds_for_exe(&entry.exe_path);
-            if let Some(&new_raw) = current.difference(&existing).next() {
-                return Ok(HWND(new_raw as *mut std::ffi::c_void));
-            }
-        }
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    if let Some(hwnd) = wait_for_window(&entry.exe_path, pid, &existing, timeout).await {
+        return Ok(hwnd);
     }
 
     warn!(
@@ -178,20 +196,30 @@ pub fn launch_browser(
         return launch_process(exe_path, &base_args, working_dir);
     }
 
-    // Batch URLs so no CreateProcessW invocation exceeds MAX_SAFE_CMDLINE_CHARS.
+    // Batch URLs so no CreateProcessW invocation exceeds MAX_SAFE_CMDLINE_CHARS,
+    // while keeping profile/data-dir flags (`profile_args`) on every batch.
+    let profile_args: Vec<String> = base_args
+        .iter()
+        .filter(|a| {
+            !a.starts_with("--remote-debugging-port")
+                && !a.starts_with("--remote-debugging-address")
+        })
+        .cloned()
+        .collect();
+
     let mut first_pid = None;
     let mut batch: Vec<String> = base_args.clone();
     let mut batch_len = build_cmdline(exe_path, &batch).len();
 
     for url in urls {
         let quoted_len = quote_win_arg(url).len() + 1;
-        if !batch.is_empty() && batch_len + quoted_len > MAX_SAFE_CMDLINE_CHARS {
+        if batch.len() > profile_args.len() && batch_len + quoted_len > MAX_SAFE_CMDLINE_CHARS {
             let pid = launch_process(exe_path, &batch, working_dir)?;
             if first_pid.is_none() {
                 first_pid = Some(pid);
             }
-            batch = vec![];
-            batch_len = quote_win_arg(exe_path).len();
+            batch = profile_args.clone();
+            batch_len = build_cmdline(exe_path, &batch).len();
         }
         batch.push(url.clone());
         batch_len += quoted_len;

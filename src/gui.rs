@@ -32,7 +32,7 @@ pub enum GuiEvent {
     SnapshotCompleted(Result<(SessionSnapshot, PathBuf), String>),
     RestoreCompleted(Result<(RestoreReport, PathBuf), String>),
     LiveRefreshed(Result<(Vec<WindowEntry>, Vec<VirtualDesktop>), String>),
-    SessionLoaded(Result<(SessionSnapshot, PathBuf), String>),
+    SessionLoaded(u64, Result<(SessionSnapshot, PathBuf), String>),
     SessionDeleted(Result<PathBuf, String>),
 }
 
@@ -61,6 +61,7 @@ pub struct PauseApp {
     // Async flags
     is_capturing: bool,
     is_restoring: bool,
+    inspect_request_seq: u64,
 
     // Failsafe recovery
     incomplete_restores: Vec<PathBuf>,
@@ -86,6 +87,7 @@ impl PauseApp {
         shared_config: Arc<Mutex<Config>>,
         config_warning: Option<String>,
         incomplete_restores: Vec<PathBuf>,
+        initial_tab: Tab,
     ) -> Self {
         let (tx, rx) = channel();
         let sessions = store::list_sessions();
@@ -126,7 +128,7 @@ impl PauseApp {
         let initial_status = config_warning.map(|w| (StatusKind::Warning, w, Instant::now()));
 
         Self {
-            active_tab: Tab::Snapshots,
+            active_tab: initial_tab,
             sessions,
             selected_session_path,
             selected_session,
@@ -136,6 +138,7 @@ impl PauseApp {
             status: initial_status,
             is_capturing: false,
             is_restoring: false,
+            inspect_request_seq: 0,
             incomplete_restores,
             shared_config,
             config,
@@ -279,11 +282,13 @@ impl PauseApp {
     }
 
     fn trigger_inspect(&mut self, path: PathBuf) {
+        self.inspect_request_seq = self.inspect_request_seq.wrapping_add(1);
+        let req_seq = self.inspect_request_seq;
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.tokio_handle.spawn(async move {
             let res = store::load_session(&path).map_err(|e| e.to_string());
-            let _ = tx.send(GuiEvent::SessionLoaded(res));
+            let _ = tx.send(GuiEvent::SessionLoaded(req_seq, res));
             ctx.request_repaint();
         });
     }
@@ -408,35 +413,32 @@ impl PauseApp {
                         }
                     }
                 }
-                GuiEvent::SessionLoaded(res) => match res {
-                    Ok((snap, path)) => {
-                        self.selected_session = Some(snap);
-                        self.selected_session_path = Some(path);
+                GuiEvent::SessionLoaded(seq, res) => {
+                    if seq == self.inspect_request_seq {
+                        match res {
+                            Ok((snap, path)) => {
+                                self.selected_session = Some(snap);
+                                self.selected_session_path = Some(path);
+                            }
+                            Err(e) => {
+                                self.set_status(
+                                    StatusKind::Error,
+                                    format!("Failed to load snapshot: {e}"),
+                                );
+                            }
+                        }
                     }
-                    Err(e) => {
-                        self.set_status(StatusKind::Error, format!("Failed to load snapshot: {e}"));
-                    }
-                },
+                }
                 GuiEvent::SessionDeleted(res) => match res {
                     Ok(path) => {
                         self.incomplete_restores.retain(|p| p != &path);
                         let deleted_selected = self.selected_session_path.as_ref() == Some(&path);
                         self.refresh_sessions();
                         if deleted_selected {
-                            if let Some(first) = self.sessions.first() {
-                                match store::load_session(&first.path) {
-                                    Ok((snap, p)) => {
-                                        self.selected_session = Some(snap);
-                                        self.selected_session_path = Some(p);
-                                    }
-                                    Err(_) => {
-                                        self.selected_session_path = None;
-                                        self.selected_session = None;
-                                    }
-                                }
-                            } else {
-                                self.selected_session_path = None;
-                                self.selected_session = None;
+                            self.selected_session_path = None;
+                            self.selected_session = None;
+                            if let Some(first_path) = self.sessions.first().map(|m| m.path.clone()) {
+                                self.trigger_inspect(first_path);
                             }
                         }
                         self.set_status(StatusKind::Info, "Session snapshot removed");
@@ -455,8 +457,12 @@ impl eframe::App for PauseApp {
         self.handle_events();
 
         if let Some((_, _, time)) = &self.status {
-            if time.elapsed() > Duration::from_secs(6) {
+            let elapsed = time.elapsed();
+            if elapsed > Duration::from_secs(6) {
                 self.status = None;
+            } else {
+                let remaining = Duration::from_secs_f32((6.05 - elapsed.as_secs_f32()).max(0.05));
+                ui.ctx().request_repaint_after(remaining);
             }
         }
 
@@ -536,15 +542,15 @@ impl eframe::App for PauseApp {
                                 fill,
                                 hover_fill: Color32::from_rgb(45, 212, 191),
                                 stroke: Stroke::NONE,
-                                padding: Margin::symmetric(16, 9),
-                                min_size: Vec2::new(168.0, 36.0),
+                                padding: Margin::symmetric(14, 9),
+                                min_size: Vec2::new(150.0, 36.0),
                             },
                         );
                         if cap_resp.clicked() {
                             self.trigger_snapshot();
                         }
 
-                        ui.add_space(16.0);
+                        ui.add_space(10.0);
                         self.tab_button(ui, Tab::Privacy, IconKind::Shield, "Privacy");
                         self.tab_button(ui, Tab::Settings, IconKind::Sliders, "Settings");
                         self.tab_button(ui, Tab::LiveDesktops, IconKind::Desktop, "Live Desktops");
@@ -759,7 +765,7 @@ impl PauseApp {
                 } else {
                     Stroke::NONE
                 },
-                padding: Margin::symmetric(11, 6),
+                padding: Margin::symmetric(9, 6),
                 min_size: Vec2::ZERO,
             },
         );
@@ -1010,7 +1016,9 @@ impl PauseApp {
                                     });
 
                                 let card_rect = frame_resp.response.rect;
-                                let pointer_in_card = ui.rect_contains_pointer(card_rect);
+                                let visible_rect = card_rect.intersect(ui.clip_rect());
+                                let pointer_in_card =
+                                    visible_rect.is_positive() && ui.rect_contains_pointer(visible_rect);
                                 let card_hovered = pointer_in_card && !child_interacted;
                                 ui.data_mut(|d| d.insert_temp(hover_id, card_hovered));
 
@@ -1501,7 +1509,10 @@ impl PauseApp {
                             egui::Slider::new(&mut self.config.max_sessions, 3..=20)
                                 .text("Max Snapshots"),
                         );
-                        if slider_resp.drag_stopped() || slider_resp.lost_focus() {
+                        if slider_resp.drag_stopped()
+                            || slider_resp.lost_focus()
+                            || (slider_resp.changed() && !slider_resp.dragged())
+                        {
                             store::rotate_sessions(&self.config);
                             self.refresh_sessions();
                             should_save = true;
@@ -1564,13 +1575,13 @@ impl PauseApp {
                             )
                             .changed()
                         {
-                            if let Err(e) = sync_launch_at_startup(self.config.launch_at_startup) {
+                            let reg_res = sync_launch_at_startup(self.config.launch_at_startup);
+                            self.persist_config("Settings updated and saved");
+                            if let Err(e) = reg_res {
                                 self.set_status(
                                     StatusKind::Warning,
-                                    format!("Saved setting, but startup registry update failed: {e}"),
+                                    format!("Settings saved, but startup registry update failed: {e}"),
                                 );
-                            } else {
-                                should_save = true;
                             }
                         }
 
@@ -1792,27 +1803,22 @@ fn icon_button(ui: &mut egui::Ui, enabled: bool, style: IconButtonStyle<'_>) -> 
     let galley = if style.text.is_empty() {
         None
     } else {
-        let rt = if style.strong {
-            RichText::new(style.text).font(font_id.clone()).strong()
-        } else {
-            RichText::new(style.text).font(font_id.clone())
-        };
-        let mut job = egui::text::LayoutJob::default();
-        let _ = rt;
-        job.append(
-            style.text,
-            0.0,
-            egui::TextFormat {
-                font_id,
-                color: if enabled {
-                    style.text_color
-                } else {
-                    style.text_color.gamma_multiply(0.55)
-                },
-                ..Default::default()
-            },
-        );
-        Some(ui.fonts_mut(|f| f.layout_job(job)))
+        let mut rt = RichText::new(style.text)
+            .font(font_id)
+            .color(if enabled {
+                style.text_color
+            } else {
+                style.text_color.gamma_multiply(0.55)
+            });
+        if style.strong {
+            rt = rt.strong();
+        }
+        Some(egui::WidgetText::from(rt).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        ))
     };
 
     let icon_w = if style.icon.is_some() {
@@ -1946,11 +1952,12 @@ pub fn run_gui(
     shared_config: Arc<Mutex<Config>>,
     config_warning: Option<String>,
     incomplete_restores: Vec<PathBuf>,
+    initial_tab: Tab,
 ) -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([780.0, 500.0])
+            .with_min_inner_size([840.0, 520.0])
             .with_title("Pause — Windows Session Snapshot"),
         ..Default::default()
     };
@@ -1965,6 +1972,7 @@ pub fn run_gui(
                 shared_config,
                 config_warning,
                 incomplete_restores,
+                initial_tab,
             )))
         }),
     )

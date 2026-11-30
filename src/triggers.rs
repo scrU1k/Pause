@@ -19,7 +19,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const PBT_APMSUSPEND: usize = 4;
-const TRIGGER_CAPTURE_TIMEOUT: Duration = Duration::from_secs(4);
+const SHUTDOWN_OVERALL_TIMEOUT: Duration = Duration::from_millis(3800);
+const SHUTDOWN_CDP_BUDGET: Duration = Duration::from_millis(1500);
+const SLEEP_OVERALL_TIMEOUT: Duration = Duration::from_millis(1800);
+const SLEEP_CDP_BUDGET: Duration = Duration::from_millis(700);
 
 type TriggerCallback = Box<dyn Fn(SnapshotTrigger, Config, tokio::runtime::Handle) + Send + Sync>;
 
@@ -159,16 +162,30 @@ fn invoke_trigger_sync(trigger: SnapshotTrigger) {
     });
 }
 
-/// Synchronously execute snapshot capture + save within Windows' shutdown budget.
+/// Synchronously execute snapshot capture + save within Windows' shutdown/sleep budget.
+/// CDP capture uses a tight inner budget so slow/closing browsers never cause the whole
+/// window/desktop snapshot to be discarded.
 pub fn run_capture_bounded(
     trigger: SnapshotTrigger,
     cfg: Config,
     rt_handle: tokio::runtime::Handle,
 ) {
     info!("Auto-capture triggered synchronously: {:?}", trigger);
+    let (overall_timeout, cdp_budget) = match trigger {
+        SnapshotTrigger::Sleep | SnapshotTrigger::Hibernate => {
+            (SLEEP_OVERALL_TIMEOUT, SLEEP_CDP_BUDGET)
+        }
+        _ => (SHUTDOWN_OVERALL_TIMEOUT, SHUTDOWN_CDP_BUDGET),
+    };
+
     let res = rt_handle.block_on(async move {
-        tokio::time::timeout(TRIGGER_CAPTURE_TIMEOUT, async move {
-            let snap = crate::snapshot::capture_all_with_config(trigger, &cfg.browsers).await;
+        tokio::time::timeout(overall_timeout, async move {
+            let snap = crate::snapshot::capture_all_with_budget(
+                trigger,
+                &cfg.browsers,
+                Some(cdp_budget),
+            )
+            .await;
             crate::store::save_snapshot(&snap, &cfg)
         })
         .await
@@ -177,7 +194,7 @@ pub fn run_capture_bounded(
     match res {
         Ok(Ok(path)) => info!("Auto-snapshot saved: {}", path.display()),
         Ok(Err(e)) => error!("Failed to save auto-snapshot: {e}"),
-        Err(_) => warn!("Auto-snapshot timed out after {:?}", TRIGGER_CAPTURE_TIMEOUT),
+        Err(_) => warn!("Auto-snapshot timed out after {:?}", overall_timeout),
     }
 }
 
