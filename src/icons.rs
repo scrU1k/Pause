@@ -5,7 +5,6 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
-    PauseLogo,
     Lock,
     Camera,
     Desktop,
@@ -34,31 +33,6 @@ pub fn paint_icon_in_rect(painter: &egui::Painter, rect: Rect, kind: IconKind, c
     let stroke = Stroke::new(sw, color);
 
     match kind {
-        IconKind::PauseLogo => {
-            let bg = Rect::from_center_size(c, Vec2::splat(s));
-            painter.rect_filled(bg, CornerRadius::same((s * 0.24) as u8), Color32::from_rgb(20, 44, 46));
-            painter.rect_stroke(
-                bg,
-                CornerRadius::same((s * 0.24) as u8),
-                Stroke::new(1.2, color),
-                StrokeKind::Inside,
-            );
-            let bar_w = s * 0.16;
-            let bar_h = s * 0.50;
-            let offset = s * 0.16;
-            let r_rad = CornerRadius::same((bar_w * 0.35).max(1.0) as u8);
-            painter.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x - offset, c.y), Vec2::new(bar_w, bar_h)),
-                r_rad,
-                color,
-            );
-            painter.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x + offset, c.y), Vec2::new(bar_w, bar_h)),
-                r_rad,
-                color,
-            );
-        }
-
         IconKind::Lock => {
             let body = Rect::from_min_max(
                 Pos2::new(c.x - s * 0.28, c.y - s * 0.04),

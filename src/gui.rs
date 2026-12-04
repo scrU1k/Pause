@@ -121,6 +121,7 @@ pub struct PauseApp {
     trigger_handle: Option<TriggerHandle>,
 
     // Background communication
+    brand_icon: egui::TextureHandle,
     egui_ctx: egui::Context,
     tokio_handle: tokio::runtime::Handle,
     event_tx: Sender<GuiEvent>,
@@ -155,6 +156,7 @@ impl PauseApp {
 
         Self::apply_fonts(&cc.egui_ctx);
         Self::apply_theme(&cc.egui_ctx);
+        let brand_icon = load_brand_texture(&cc.egui_ctx);
 
         // Auto-select the newest session on startup so the Inspector is immediately useful.
         let (selected_session_path, selected_session) = if let Some(first) = sessions.first() {
@@ -215,6 +217,7 @@ impl PauseApp {
             hotkey_input,
             excluded_exes_input,
             trigger_handle,
+            brand_icon,
             egui_ctx: cc.egui_ctx.clone(),
             tokio_handle,
             event_tx: tx,
@@ -286,32 +289,44 @@ impl PauseApp {
 
     fn apply_theme(ctx: &egui::Context) {
         let mut visuals = egui::Visuals::dark();
-        visuals.override_text_color = Some(Color32::from_rgb(232, 236, 242));
+        visuals.override_text_color = Some(Color32::from_rgb(236, 242, 255));
 
-        visuals.panel_fill = Color32::from_rgb(17, 19, 24);
-        visuals.window_fill = Color32::from_rgb(22, 25, 30);
-        visuals.faint_bg_color = Color32::from_rgb(28, 32, 40);
-        visuals.extreme_bg_color = Color32::from_rgb(13, 15, 19);
+        visuals.panel_fill = Color32::TRANSPARENT;
+        visuals.window_fill = Color32::from_rgba_unmultiplied(24, 26, 32, 242);
+        visuals.window_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42));
+        visuals.window_corner_radius = CornerRadius::same(12);
+        visuals.window_shadow = egui::Shadow {
+            offset: [0, 10],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+        };
+        visuals.faint_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+        visuals.extreme_bg_color = Color32::from_rgba_unmultiplied(14, 16, 20, 210);
 
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 30, 36);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
         visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0, Color32::from_rgb(42, 48, 58));
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30));
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 35, 42);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(48, 55, 68));
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+        visuals.widgets.inactive.bg_stroke =
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 38));
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 48, 58);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(20, 184, 166));
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 32);
+        visuals.widgets.hovered.bg_stroke =
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(125, 211, 252, 155));
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
-        visuals.widgets.active.bg_fill = Color32::from_rgb(20, 184, 166);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(45, 212, 191));
-        visuals.widgets.active.corner_radius = CornerRadius::same(6);
+        visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(96, 190, 255, 210);
+        visuals.widgets.active.bg_stroke =
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(224, 242, 254, 210));
+        visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
-        visuals.selection.bg_fill = Color32::from_rgb(20, 184, 166);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(45, 212, 191));
+        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(96, 185, 250, 170);
+        visuals.selection.stroke =
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(186, 230, 253, 210));
 
         ctx.set_visuals(visuals);
     }
@@ -630,65 +645,56 @@ impl eframe::App for PauseApp {
             }
         }
 
-        // Top Navigation & Header
+        // Paint continuous sapphire-violet aurora backdrop behind all frosted glass panels
+        paint_glassmorphic_backdrop(ui);
+
+        // Top Navigation & Header (Frosted Charcoal Glass Bar)
         egui::Panel::top("header_panel")
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(14, 16, 20))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(30, 35, 44)))
+                    .fill(Color32::from_rgba_unmultiplied(18, 20, 25, 198))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                    ))
                     .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    paint_icon(ui, IconKind::PauseLogo, 26.0, Color32::from_rgb(20, 184, 166));
-                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Image::from_texture(&self.brand_icon)
+                            .fit_to_exact_size(Vec2::splat(30.0))
+                            .corner_radius(CornerRadius::same(7)),
+                    );
+                    ui.add_space(6.0);
                     ui.label(
                         RichText::new("Pause")
                             .size(20.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(Color32::from_rgb(242, 247, 255)),
                     );
                     ui.label(
                         RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
                             .size(11.0)
-                            .color(Color32::from_rgb(120, 130, 145)),
+                            .color(Color32::from_rgb(165, 182, 220)),
                     );
 
-                    ui.add_space(8.0);
-                    Frame::new()
-                        .fill(Color32::from_rgb(18, 30, 32))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(20, 184, 166)))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(10, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                paint_icon(
-                                    ui,
-                                    IconKind::Lock,
-                                    12.0,
-                                    Color32::from_rgb(45, 212, 191),
-                                );
-                                ui.label(
-                                    RichText::new("100% Offline")
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(45, 212, 191)),
-                                );
-                            });
-                        });
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Primary Capture Snapshot button — sized up for instant access
-                        let (fill, text_color, label) = if self.is_capturing {
+                        // Primary Capture Snapshot button — frosted icy cyan pill
+                        let (fill, hover_fill, text_color, stroke, label) = if self.is_capturing {
                             (
-                                Color32::from_rgb(245, 158, 11),
-                                Color32::from_rgb(20, 14, 6),
+                                Color32::from_rgba_unmultiplied(251, 191, 36, 230),
+                                Color32::from_rgba_unmultiplied(252, 211, 77, 240),
+                                Color32::from_rgb(24, 15, 6),
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
                                 "Capturing...",
                             )
                         } else {
                             (
-                                Color32::from_rgb(20, 184, 166),
-                                Color32::from_rgb(10, 20, 20),
+                                Color32::from_rgba_unmultiplied(112, 204, 255, 232),
+                                Color32::from_rgba_unmultiplied(150, 222, 255, 245),
+                                Color32::from_rgb(10, 18, 48),
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
                                 "Capture Snapshot",
                             )
                         };
@@ -704,8 +710,8 @@ impl eframe::App for PauseApp {
                                 strong: true,
                                 text_color,
                                 fill,
-                                hover_fill: Color32::from_rgb(45, 212, 191),
-                                stroke: Stroke::NONE,
+                                hover_fill,
+                                stroke,
                                 padding: Margin::symmetric(14, 9),
                                 min_size: Vec2::new(150.0, 36.0),
                             },
@@ -726,27 +732,27 @@ impl eframe::App for PauseApp {
                     ui.add_space(8.0);
                     let (bg, border, text_color, icon) = match kind {
                         StatusKind::Success => (
-                            Color32::from_rgb(16, 36, 28),
-                            Color32::from_rgb(34, 197, 94),
-                            Color32::from_rgb(187, 247, 208),
+                            Color32::from_rgba_unmultiplied(16, 56, 52, 175),
+                            Color32::from_rgba_unmultiplied(74, 222, 128, 190),
+                            Color32::from_rgb(209, 250, 229),
                             IconKind::Check,
                         ),
                         StatusKind::Info => (
-                            Color32::from_rgb(16, 32, 44),
-                            Color32::from_rgb(14, 165, 233),
-                            Color32::from_rgb(186, 230, 253),
+                            Color32::from_rgba_unmultiplied(22, 46, 94, 175),
+                            Color32::from_rgba_unmultiplied(125, 211, 252, 190),
+                            Color32::from_rgb(224, 242, 254),
                             IconKind::Info,
                         ),
                         StatusKind::Warning => (
-                            Color32::from_rgb(42, 32, 16),
-                            Color32::from_rgb(245, 158, 11),
-                            Color32::from_rgb(254, 240, 138),
+                            Color32::from_rgba_unmultiplied(64, 42, 20, 180),
+                            Color32::from_rgba_unmultiplied(251, 191, 36, 195),
+                            Color32::from_rgb(254, 243, 199),
                             IconKind::Warning,
                         ),
                         StatusKind::Error => (
-                            Color32::from_rgb(44, 20, 24),
-                            Color32::from_rgb(239, 68, 68),
-                            Color32::from_rgb(254, 202, 202),
+                            Color32::from_rgba_unmultiplied(72, 24, 44, 185),
+                            Color32::from_rgba_unmultiplied(251, 113, 133, 205),
+                            Color32::from_rgb(255, 228, 230),
                             IconKind::Error,
                         ),
                     };
@@ -754,8 +760,8 @@ impl eframe::App for PauseApp {
                     Frame::new()
                         .fill(bg)
                         .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 7))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 paint_icon(ui, icon, 14.0, border);
@@ -765,11 +771,11 @@ impl eframe::App for PauseApp {
                 }
             });
 
-        // Main Content Area
+        // Main Content Area (Transparent over the glassmorphic mesh)
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(18, 20, 24))
+                    .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin::symmetric(24, 16)),
             )
             .show(ui, |ui| {
@@ -791,9 +797,12 @@ impl PauseApp {
     fn render_banners(&mut self, ui: &mut egui::Ui) {
         if !self.config.privacy_notice_shown {
             Frame::new()
-                .fill(Color32::from_rgb(18, 34, 38))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(20, 184, 166)))
-                .corner_radius(CornerRadius::same(8))
+                .fill(Color32::from_rgba_unmultiplied(30, 34, 42, 185))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(165, 200, 230, 95),
+                ))
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     egui::Sides::new().shrink_left().show(
@@ -803,7 +812,7 @@ impl PauseApp {
                                 ui,
                                 IconKind::Lock,
                                 14.0,
-                                Color32::from_rgb(45, 212, 191),
+                                Color32::from_rgb(125, 211, 252),
                             );
                             ui.add(
                                 egui::Label::new(
@@ -811,7 +820,7 @@ impl PauseApp {
                                         "Privacy Notice: Pause operates 100% offline. Snapshots stay locally in %APPDATA%\\Pause\\sessions\\ and may include window titles, file paths, and non-incognito browser URLs.",
                                     )
                                     .size(12.0)
-                                    .color(Color32::from_rgb(190, 235, 230)),
+                                    .color(Color32::from_rgb(215, 232, 255)),
                                 )
                                 .wrap(),
                             );
@@ -836,9 +845,12 @@ impl PauseApp {
         if let Some(ref sentinel) = self.unclean_sentinel {
             let started = sentinel.started_at.format("%d %b %H:%M").to_string();
             Frame::new()
-                .fill(Color32::from_rgb(44, 24, 26))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
-                .corner_radius(CornerRadius::same(8))
+                .fill(Color32::from_rgba_unmultiplied(68, 22, 42, 180))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(251, 113, 133, 175),
+                ))
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     egui::Sides::new().shrink_left().show(
@@ -884,15 +896,18 @@ impl PauseApp {
                 .unwrap_or("crash.log")
                 .to_string();
             Frame::new()
-                .fill(Color32::from_rgb(42, 28, 18))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
-                .corner_radius(CornerRadius::same(8))
+                .fill(Color32::from_rgba_unmultiplied(60, 38, 22, 175))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(251, 191, 36, 170),
+                ))
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     egui::Sides::new().shrink_left().show(
                         ui,
                         |ui| {
-                            paint_icon(ui, IconKind::Warning, 14.0, Color32::from_rgb(245, 158, 11));
+                            paint_icon(ui, IconKind::Warning, 14.0, Color32::from_rgb(251, 191, 36));
                             ui.label(
                                 RichText::new(format!(
                                     "Local panic diagnostic log saved from previous run: {fname}"
@@ -923,9 +938,12 @@ impl PauseApp {
                 .unwrap_or("unknown")
                 .to_string();
             Frame::new()
-                .fill(Color32::from_rgb(45, 30, 16))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
-                .corner_radius(CornerRadius::same(8))
+                .fill(Color32::from_rgba_unmultiplied(64, 40, 22, 175))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(251, 191, 36, 170),
+                ))
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     egui::Sides::new().shrink_left().show(
@@ -994,9 +1012,9 @@ impl PauseApp {
     fn tab_button(&mut self, ui: &mut egui::Ui, tab: Tab, icon: IconKind, label: &str) {
         let is_active = self.active_tab == tab;
         let color = if is_active {
-            Color32::from_rgb(45, 212, 191)
+            Color32::from_rgb(176, 232, 255)
         } else {
-            Color32::from_rgb(165, 175, 190)
+            Color32::from_rgb(185, 198, 226)
         };
 
         let resp = icon_button(
@@ -1010,17 +1028,17 @@ impl PauseApp {
                 strong: is_active,
                 text_color: color,
                 fill: if is_active {
-                    Color32::from_rgb(22, 34, 40)
+                    Color32::from_rgba_unmultiplied(125, 211, 252, 34)
                 } else {
                     Color32::TRANSPARENT
                 },
-                hover_fill: Color32::from_rgb(28, 34, 44),
+                hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
                 stroke: if is_active {
-                    Stroke::new(1.0, Color32::from_rgb(20, 184, 166))
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(125, 211, 252, 130))
                 } else {
                     Stroke::NONE
                 },
-                padding: Margin::symmetric(9, 6),
+                padding: Margin::symmetric(10, 6),
                 min_size: Vec2::ZERO,
             },
         );
@@ -1049,10 +1067,10 @@ impl PauseApp {
                         text: "Refresh List",
                         text_size: 12.0,
                         strong: false,
-                        text_color: Color32::from_rgb(220, 226, 235),
-                        fill: Color32::from_rgb(28, 33, 42),
-                        hover_fill: Color32::from_rgb(38, 45, 56),
-                        stroke: Stroke::new(1.0, Color32::from_rgb(50, 58, 72)),
+                        text_color: Color32::from_rgb(226, 234, 250),
+                        fill: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                        hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                        stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
                         padding: Margin::symmetric(10, 5),
                         min_size: Vec2::ZERO,
                     },
@@ -1065,7 +1083,7 @@ impl PauseApp {
                 ui.label(
                     RichText::new(format!("{} stored snapshots", self.sessions.len()))
                         .size(12.0)
-                        .color(Color32::from_rgb(130, 140, 155)),
+                        .color(Color32::from_rgb(168, 182, 214)),
                 );
             });
         });
@@ -1076,58 +1094,56 @@ impl PauseApp {
                 "Click any snapshot card to inspect its windows, or save unsaved edits before capturing. Incognito/private tabs are never captured.",
             )
             .size(11.5)
-            .color(Color32::from_rgb(130, 140, 155)),
+            .color(Color32::from_rgb(168, 182, 214)),
         );
         ui.add_space(12.0);
 
         if self.sessions.is_empty() {
-            Frame::new()
-                .fill(Color32::from_rgb(24, 28, 35))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 55)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(24, 36))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        paint_icon(ui, IconKind::Camera, 36.0, Color32::from_rgb(20, 184, 166));
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("No Session Snapshots Yet")
-                                .size(16.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                "Take a snapshot to capture all your open apps, windows, and virtual desktop layouts.",
-                            )
-                            .size(13.0)
-                            .color(Color32::from_rgb(140, 150, 165)),
-                        );
-                        ui.add_space(16.0);
-                        if icon_button(
-                            ui,
-                            !self.is_capturing,
-                            IconButtonStyle {
-                                icon: Some(IconKind::Camera),
-                                icon_size: 16.0,
-                                text: "Take First Snapshot",
-                                text_size: 14.0,
-                                strong: true,
-                                text_color: Color32::from_rgb(10, 20, 20),
-                                fill: Color32::from_rgb(20, 184, 166),
-                                hover_fill: Color32::from_rgb(45, 212, 191),
-                                stroke: Stroke::NONE,
-                                padding: Margin::symmetric(18, 10),
-                                min_size: Vec2::new(190.0, 38.0),
-                            },
+            glass_card_frame(Margin::symmetric(24, 36)).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    paint_icon(ui, IconKind::Camera, 36.0, Color32::from_rgb(125, 211, 252));
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("No Session Snapshots Yet")
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Take a snapshot to capture all your open apps, windows, and virtual desktop layouts.",
                         )
-                        .clicked()
-                        {
-                            self.trigger_snapshot();
-                        }
-                    });
+                        .size(13.0)
+                        .color(Color32::from_rgb(176, 190, 222)),
+                    );
+                    ui.add_space(16.0);
+                    if icon_button(
+                        ui,
+                        !self.is_capturing,
+                        IconButtonStyle {
+                            icon: Some(IconKind::Camera),
+                            icon_size: 16.0,
+                            text: "Take First Snapshot",
+                            text_size: 14.0,
+                            strong: true,
+                            text_color: Color32::from_rgb(10, 18, 48),
+                            fill: Color32::from_rgba_unmultiplied(112, 204, 255, 232),
+                            hover_fill: Color32::from_rgba_unmultiplied(150, 222, 255, 245),
+                            stroke: Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+                            ),
+                            padding: Margin::symmetric(18, 10),
+                            min_size: Vec2::new(190.0, 38.0),
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.trigger_snapshot();
+                    }
                 });
+            });
             return;
         }
 
@@ -1161,23 +1177,29 @@ impl PauseApp {
 
                                 let frame_resp = Frame::new()
                                     .fill(if is_selected {
-                                        Color32::from_rgb(24, 36, 42)
+                                        Color32::from_rgba_unmultiplied(40, 48, 60, 205)
                                     } else if was_hovered {
-                                        Color32::from_rgb(28, 33, 41)
+                                        Color32::from_rgba_unmultiplied(36, 40, 48, 188)
                                     } else {
-                                        Color32::from_rgb(23, 27, 33)
+                                        Color32::from_rgba_unmultiplied(26, 29, 35, 170)
                                     })
                                     .stroke(Stroke::new(
                                         if is_selected { 1.4 } else { 1.0 },
                                         if is_selected {
-                                            Color32::from_rgb(20, 184, 166)
+                                            Color32::from_rgba_unmultiplied(148, 205, 240, 185)
                                         } else if was_hovered {
-                                            Color32::from_rgb(64, 78, 96)
+                                            Color32::from_rgba_unmultiplied(210, 222, 238, 82)
                                         } else {
-                                            Color32::from_rgb(38, 44, 54)
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 30)
                                         },
                                     ))
-                                    .corner_radius(CornerRadius::same(8))
+                                    .shadow(egui::Shadow {
+                                        offset: [0, 4],
+                                        blur: 14,
+                                        spread: 0,
+                                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+                                    })
+                                    .corner_radius(CornerRadius::same(12))
                                     .inner_margin(Margin::symmetric(14, 11))
                                     .show(ui, |ui| {
                                         egui::Sides::new().shrink_left().show(
@@ -1190,15 +1212,19 @@ impl PauseApp {
                                                 };
                                                 if meta.pinned {
                                                     Frame::new()
-                                                        .fill(Color32::from_rgb(50, 42, 16))
-                                                        .corner_radius(CornerRadius::same(4))
+                                                        .fill(Color32::from_rgba_unmultiplied(251, 191, 36, 38))
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            Color32::from_rgba_unmultiplied(251, 191, 36, 110),
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(5))
                                                         .inner_margin(Margin::symmetric(5, 1))
                                                         .show(ui, |ui| {
                                                             ui.label(
                                                                 RichText::new("PIN")
                                                                     .size(9.5)
                                                                     .strong()
-                                                                    .color(Color32::from_rgb(250, 204, 21)),
+                                                                    .color(Color32::from_rgb(253, 224, 71)),
                                                             );
                                                         });
                                                 }
@@ -1221,7 +1247,7 @@ impl PauseApp {
                                         ui.label(
                                             RichText::new(&meta.filename)
                                                 .size(11.0)
-                                                .color(Color32::from_rgb(118, 128, 145)),
+                                                .color(Color32::from_rgb(152, 168, 204)),
                                         );
 
                                         ui.add_space(8.0);
@@ -1235,12 +1261,12 @@ impl PauseApp {
                                                     text: "Restore",
                                                     text_size: 12.0,
                                                     strong: true,
-                                                    text_color: Color32::from_rgb(45, 212, 191),
-                                                    fill: Color32::from_rgb(20, 36, 40),
-                                                    hover_fill: Color32::from_rgb(26, 48, 52),
+                                                    text_color: Color32::from_rgb(186, 230, 253),
+                                                    fill: Color32::from_rgba_unmultiplied(125, 211, 252, 26),
+                                                    hover_fill: Color32::from_rgba_unmultiplied(125, 211, 252, 48),
                                                     stroke: Stroke::new(
                                                         1.0,
-                                                        Color32::from_rgb(26, 80, 78),
+                                                        Color32::from_rgba_unmultiplied(125, 211, 252, 105),
                                                     ),
                                                     padding: Margin::symmetric(10, 4),
                                                     min_size: Vec2::ZERO,
@@ -1266,15 +1292,15 @@ impl PauseApp {
                                                             text_size: 12.0,
                                                             strong: false,
                                                             text_color: Color32::from_rgb(
-                                                                239, 100, 100,
+                                                                251, 146, 160,
                                                             ),
-                                                            fill: Color32::from_rgb(36, 24, 28),
-                                                            hover_fill: Color32::from_rgb(
-                                                                62, 28, 34,
+                                                            fill: Color32::from_rgba_unmultiplied(244, 63, 94, 24),
+                                                            hover_fill: Color32::from_rgba_unmultiplied(
+                                                                244, 63, 94, 52,
                                                             ),
                                                             stroke: Stroke::new(
                                                                 1.0,
-                                                                Color32::from_rgb(72, 36, 42),
+                                                                Color32::from_rgba_unmultiplied(251, 113, 133, 85),
                                                             ),
                                                             padding: Margin::symmetric(7, 4),
                                                             min_size: Vec2::ZERO,
@@ -1336,7 +1362,11 @@ impl PauseApp {
                             ui,
                             |ui| {
                                 ui.vertical(|ui| {
-                                    ui.heading(RichText::new("Session Details").size(16.0).strong());
+                                    ui.horizontal(|ui| {
+                                        paint_window_dots(ui, 120);
+                                        ui.add_space(4.0);
+                                        ui.heading(RichText::new("Session Details").size(16.0).strong());
+                                    });
                                     ui.label(
                                         RichText::new(format!(
                                             "Captured: {} · Trigger: {} · Schema v{} · Monitors: {}",
@@ -1346,7 +1376,7 @@ impl PauseApp {
                                             snap.monitors.len().max(1)
                                         ))
                                         .size(11.5)
-                                        .color(Color32::from_rgb(140, 150, 165)),
+                                        .color(Color32::from_rgb(168, 182, 214)),
                                     );
                                 });
                             },
@@ -1369,10 +1399,13 @@ impl PauseApp {
                                             text: &btn_label,
                                             text_size: 13.0,
                                             strong: true,
-                                            text_color: Color32::from_rgb(10, 20, 20),
-                                            fill: Color32::from_rgb(20, 184, 166),
-                                            hover_fill: Color32::from_rgb(45, 212, 191),
-                                            stroke: Stroke::NONE,
+                                            text_color: Color32::from_rgb(10, 18, 48),
+                                            fill: Color32::from_rgba_unmultiplied(112, 204, 255, 232),
+                                            hover_fill: Color32::from_rgba_unmultiplied(150, 222, 255, 245),
+                                            stroke: Stroke::new(
+                                                1.0,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+                                            ),
                                             padding: Margin::symmetric(14, 7),
                                             min_size: Vec2::new(155.0, 32.0),
                                         },
@@ -1514,33 +1547,36 @@ impl PauseApp {
                 .unwrap_or_else(|| format!("Desktop {}", idx + 1));
             let windows = by_desktop.remove(&vd.id).unwrap_or_default();
 
-            Frame::new()
-                .fill(Color32::from_rgb(22, 26, 32))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 55)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+            let frame_resp = glass_card_frame(Margin::symmetric(14, 11)).show(ui, |ui| {
+                egui::Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        paint_window_dots(ui, 115);
+                        ui.add_space(2.0);
                         paint_icon(
                             ui,
                             IconKind::Desktop,
                             14.0,
-                            Color32::from_rgb(45, 212, 191),
+                            Color32::from_rgb(125, 211, 252),
                         );
                         ui.label(RichText::new(&desktop_name).size(14.0).strong());
+                    },
+                    |ui| {
                         ui.label(
-                            RichText::new(format!("({} windows)", windows.len()))
+                            RichText::new(format!("{} windows", windows.len()))
                                 .size(11.0)
-                                .color(Color32::from_rgb(130, 140, 155)),
+                                .color(Color32::from_rgb(168, 184, 218)),
                         );
-                    });
+                    },
+                );
 
-                    ui.add_space(6.0);
+                ui.add_space(6.0);
 
-                    for (w_idx, w) in windows {
-                        self.render_selectable_window_row(ui, w_idx, w);
-                    }
-                });
+                for (w_idx, w) in windows {
+                    self.render_selectable_window_row(ui, w_idx, w);
+                }
+            });
+            paint_glass_specular(ui, frame_resp.response.rect, 12.0);
 
             ui.add_space(8.0);
         }
@@ -1554,53 +1590,54 @@ impl PauseApp {
             } else {
                 format!("Other Windows ({desktop_id})")
             };
-            Frame::new()
-                .fill(Color32::from_rgb(22, 26, 32))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 55)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        paint_icon(
-                            ui,
-                            IconKind::Desktop,
-                            14.0,
-                            Color32::from_rgb(130, 140, 155),
-                        );
-                        ui.label(RichText::new(group_label).size(13.0).strong());
-                        ui.label(
-                            RichText::new(format!("({} windows)", windows.len()))
-                                .size(11.0)
-                                .color(Color32::from_rgb(130, 140, 155)),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    for (w_idx, w) in windows {
-                        self.render_selectable_window_row(ui, w_idx, w);
-                    }
+            let frame_resp = glass_card_frame(Margin::symmetric(14, 11)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    paint_window_dots(ui, 85);
+                    ui.add_space(2.0);
+                    paint_icon(
+                        ui,
+                        IconKind::Desktop,
+                        14.0,
+                        Color32::from_rgb(168, 184, 218),
+                    );
+                    ui.label(RichText::new(group_label).size(13.0).strong());
+                    ui.label(
+                        RichText::new(format!("({} windows)", windows.len()))
+                            .size(11.0)
+                            .color(Color32::from_rgb(168, 184, 218)),
+                    );
                 });
+                ui.add_space(4.0);
+                for (w_idx, w) in windows {
+                    self.render_selectable_window_row(ui, w_idx, w);
+                }
+            });
+            paint_glass_specular(ui, frame_resp.response.rect, 12.0);
             ui.add_space(8.0);
         }
     }
 
     fn metric_chip(&self, ui: &mut egui::Ui, label: &str, value: &str) {
         Frame::new()
-            .fill(Color32::from_rgb(26, 30, 38))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(42, 48, 60)))
-            .corner_radius(CornerRadius::same(6))
+            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 16))
+            .stroke(Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+            ))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(label)
                             .size(11.0)
-                            .color(Color32::from_rgb(140, 150, 165)),
+                            .color(Color32::from_rgb(172, 188, 222)),
                     );
                     ui.label(
                         RichText::new(value)
                             .size(12.0)
                             .strong()
-                            .color(Color32::from_rgb(45, 212, 191)),
+                            .color(Color32::from_rgb(165, 228, 255)),
                     );
                 });
             });
@@ -1869,7 +1906,7 @@ impl PauseApp {
                     ui.label(
                         RichText::new("Real-time preview of open windows and Windows 11 Task View virtual desktop assignments.")
                             .size(12.0)
-                            .color(Color32::from_rgb(140, 150, 165)),
+                            .color(Color32::from_rgb(168, 182, 214)),
                     );
                 });
             },
@@ -1887,10 +1924,10 @@ impl PauseApp {
                         },
                         text_size: 12.5,
                         strong: true,
-                        text_color: Color32::from_rgb(230, 240, 240),
-                        fill: Color32::from_rgb(24, 34, 42),
-                        hover_fill: Color32::from_rgb(32, 46, 56),
-                        stroke: Stroke::new(1.0, Color32::from_rgb(20, 184, 166)),
+                        text_color: Color32::from_rgb(220, 238, 255),
+                        fill: Color32::from_rgba_unmultiplied(125, 211, 252, 26),
+                        hover_fill: Color32::from_rgba_unmultiplied(125, 211, 252, 48),
+                        stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(125, 211, 252, 125)),
                         padding: Margin::symmetric(12, 6),
                         min_size: Vec2::ZERO,
                     },
@@ -1924,48 +1961,46 @@ impl PauseApp {
                             .unwrap_or_else(|| format!("Desktop {}", idx + 1));
                         let wins = by_desktop.remove(&vd.id).unwrap_or_default();
 
-                        Frame::new()
-                            .fill(Color32::from_rgb(24, 28, 35))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
-                                egui::Sides::new().shrink_left().show(
-                                    ui,
-                                    |ui| {
-                                        paint_icon(
-                                            ui,
-                                            IconKind::Desktop,
-                                            16.0,
-                                            Color32::from_rgb(45, 212, 191),
-                                        );
-                                        ui.label(
-                                            RichText::new(&dname)
-                                                .size(15.0)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("GUID: {}", vd.id))
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(100, 110, 125)),
-                                        );
-                                    },
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{} open windows", wins.len()))
-                                                .size(12.0)
-                                                .color(Color32::from_rgb(45, 212, 191)),
-                                        );
-                                    },
-                                );
+                        let frame_resp = glass_card_frame(Margin::symmetric(16, 12)).show(ui, |ui| {
+                            egui::Sides::new().shrink_left().show(
+                                ui,
+                                |ui| {
+                                    paint_window_dots(ui, 115);
+                                    ui.add_space(2.0);
+                                    paint_icon(
+                                        ui,
+                                        IconKind::Desktop,
+                                        16.0,
+                                        Color32::from_rgb(125, 211, 252),
+                                    );
+                                    ui.label(
+                                        RichText::new(&dname)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("GUID: {}", vd.id))
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(145, 162, 198)),
+                                    );
+                                },
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{} open windows", wins.len()))
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(165, 228, 255)),
+                                    );
+                                },
+                            );
 
-                                ui.add_space(8.0);
+                            ui.add_space(8.0);
 
-                                for w in wins {
-                                    self.render_window_row(ui, w);
-                                }
-                            });
+                            for w in wins {
+                                self.render_window_row(ui, w);
+                            }
+                        });
+                        paint_glass_specular(ui, frame_resp.response.rect, 12.0);
 
                         ui.add_space(10.0);
                     }
@@ -1980,18 +2015,14 @@ impl PauseApp {
                             } else {
                                 format!("Other Desktop: {desktop_id}")
                             };
-                        Frame::new()
-                            .fill(Color32::from_rgb(24, 28, 35))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(group_label).size(14.0).strong());
-                                ui.add_space(6.0);
-                                for w in wins {
-                                    self.render_window_row(ui, w);
-                                }
-                            });
+                        let frame_resp = glass_card_frame(Margin::symmetric(16, 12)).show(ui, |ui| {
+                            ui.label(RichText::new(group_label).size(14.0).strong());
+                            ui.add_space(6.0);
+                            for w in wins {
+                                self.render_window_row(ui, w);
+                            }
+                        });
+                        paint_glass_specular(ui, frame_resp.response.rect, 12.0);
                         ui.add_space(10.0);
                     }
                 });
@@ -2017,12 +2048,7 @@ impl PauseApp {
             .id_salt("settings_scroll")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgb(24, 28, 35))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(20, 16))
-                    .show(ui, |ui| {
+                let frame_resp = glass_card_frame(Margin::symmetric(20, 16)).show(ui, |ui| {
                         ui.label(RichText::new("Snapshot Retention Policy").size(15.0).strong());
                         ui.add_space(4.0);
                         ui.label(
@@ -2308,10 +2334,13 @@ impl PauseApp {
                                     text: "Open Sessions Directory",
                                     text_size: 12.0,
                                     strong: false,
-                                    text_color: Color32::from_rgb(220, 228, 238),
-                                    fill: Color32::from_rgb(30, 35, 44),
-                                    hover_fill: Color32::from_rgb(40, 46, 58),
-                                    stroke: Stroke::new(1.0, Color32::from_rgb(52, 60, 74)),
+                                    text_color: Color32::from_rgb(228, 236, 252),
+                                    fill: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                    hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                                    stroke: Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                                    ),
                                     padding: Margin::symmetric(10, 6),
                                     min_size: Vec2::ZERO,
                                 },
@@ -2332,10 +2361,13 @@ impl PauseApp {
                                     text: "Open Config Directory",
                                     text_size: 12.0,
                                     strong: false,
-                                    text_color: Color32::from_rgb(220, 228, 238),
-                                    fill: Color32::from_rgb(30, 35, 44),
-                                    hover_fill: Color32::from_rgb(40, 46, 58),
-                                    stroke: Stroke::new(1.0, Color32::from_rgb(52, 60, 74)),
+                                    text_color: Color32::from_rgb(228, 236, 252),
+                                    fill: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                    hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                                    stroke: Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                                    ),
                                     padding: Margin::symmetric(10, 6),
                                     min_size: Vec2::ZERO,
                                 },
@@ -2396,6 +2428,7 @@ impl PauseApp {
                             }
                         });
                     });
+                paint_glass_specular(ui, frame_resp.response.rect, 12.0);
             });
 
         if jump_to_limitations {
@@ -2442,22 +2475,22 @@ impl PauseApp {
                         text_size: 12.5,
                         strong: selected,
                         text_color: if selected {
-                            Color32::from_rgb(45, 212, 191)
+                            Color32::from_rgb(176, 232, 255)
                         } else {
-                            Color32::from_rgb(185, 195, 210)
+                            Color32::from_rgb(196, 210, 236)
                         },
                         fill: if selected {
-                            Color32::from_rgb(20, 44, 48)
+                            Color32::from_rgba_unmultiplied(125, 211, 252, 34)
                         } else {
-                            Color32::from_rgb(26, 30, 38)
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
                         },
-                        hover_fill: Color32::from_rgb(32, 42, 52),
+                        hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
                         stroke: Stroke::new(
                             1.0,
                             if selected {
-                                Color32::from_rgb(20, 184, 166)
+                                Color32::from_rgba_unmultiplied(125, 211, 252, 145)
                             } else {
-                                Color32::from_rgb(44, 52, 66)
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 36)
                             },
                         ),
                         padding: Margin::symmetric(12, 6),
@@ -2476,10 +2509,19 @@ impl PauseApp {
             .auto_shrink([false; 2])
             .show(ui, |ui| match self.privacy_subtab {
                 PrivacySubTab::Overview => {
-                    Frame::new()
-                        .fill(Color32::from_rgb(20, 28, 34))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(20, 184, 166)))
-                        .corner_radius(CornerRadius::same(8))
+                    let hero = Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(32, 36, 44, 185))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(165, 200, 230, 105),
+                        ))
+                        .shadow(egui::Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 105),
+                        })
+                        .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(20, 16))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -2487,7 +2529,7 @@ impl PauseApp {
                                     ui,
                                     IconKind::Shield,
                                     26.0,
-                                    Color32::from_rgb(45, 212, 191),
+                                    Color32::from_rgb(125, 211, 252),
                                 );
                                 ui.add_space(6.0);
                                 ui.vertical(|ui| {
@@ -2495,25 +2537,21 @@ impl PauseApp {
                                         RichText::new("Zero Network Connection · 100% Private")
                                             .size(15.0)
                                             .strong()
-                                            .color(Color32::from_rgb(45, 212, 191)),
+                                            .color(Color32::from_rgb(186, 230, 253)),
                                     );
                                     ui.label(
                                         RichText::new("Pause operates entirely locally on this computer. It contains no analytics, telemetry, or external connections.")
                                             .size(12.0)
-                                            .color(Color32::from_rgb(180, 220, 215)),
+                                            .color(Color32::from_rgb(208, 224, 248)),
                                     );
                                 });
                             });
                         });
+                    paint_glass_specular(ui, hero.response.rect, 12.0);
 
                     ui.add_space(14.0);
 
-                    Frame::new()
-                        .fill(Color32::from_rgb(24, 28, 35))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(20, 16))
-                        .show(ui, |ui| {
+                    let body_card = glass_card_frame(Margin::symmetric(20, 16)).show(ui, |ui| {
                             ui.label(RichText::new("How Pause Safeguards Your Data").size(14.0).strong());
                             ui.add_space(8.0);
 
@@ -2529,7 +2567,7 @@ impl PauseApp {
                                     ui.label(
                                         RichText::new("•")
                                             .size(14.0)
-                                            .color(Color32::from_rgb(20, 184, 166)),
+                                            .color(Color32::from_rgb(125, 211, 252)),
                                     );
                                     ui.label(RichText::new(heading).size(13.0).strong());
                                 });
@@ -2539,7 +2577,7 @@ impl PauseApp {
                                         egui::Label::new(
                                             RichText::new(body)
                                                 .size(12.0)
-                                                .color(Color32::from_rgb(140, 150, 165)),
+                                                .color(Color32::from_rgb(172, 186, 216)),
                                         )
                                         .wrap(),
                                     );
@@ -2547,6 +2585,7 @@ impl PauseApp {
                                 ui.add_space(6.0);
                             }
                         });
+                    paint_glass_specular(ui, body_card.response.rect, 12.0);
                 }
                 PrivacySubTab::PrivacyPolicy => {
                     Self::render_doc_card(
@@ -2565,12 +2604,7 @@ impl PauseApp {
                     );
                 }
                 PrivacySubTab::Limitations => {
-                    Frame::new()
-                        .fill(Color32::from_rgb(24, 28, 35))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(20, 16))
-                        .show(ui, |ui| {
+                    let lim_card = glass_card_frame(Margin::symmetric(20, 16)).show(ui, |ui| {
                             ui.label(
                                 RichText::new("Known Limitations & Possible Failure Modes")
                                     .size(15.0)
@@ -2582,7 +2616,7 @@ impl PauseApp {
                                     "Understanding OS and browser boundaries helps avoid surprises during capture or restore:",
                                 )
                                 .size(12.0)
-                                .color(Color32::from_rgb(145, 155, 170)),
+                                .color(Color32::from_rgb(168, 182, 214)),
                             );
                             ui.add_space(10.0);
 
@@ -2592,7 +2626,7 @@ impl PauseApp {
                                         ui,
                                         IconKind::Warning,
                                         13.0,
-                                        Color32::from_rgb(245, 158, 11),
+                                        Color32::from_rgb(251, 191, 36),
                                     );
                                     ui.label(RichText::new(*title).size(13.0).strong());
                                 });
@@ -2602,7 +2636,7 @@ impl PauseApp {
                                         egui::Label::new(
                                             RichText::new(*detail)
                                                 .size(12.0)
-                                                .color(Color32::from_rgb(160, 170, 185)),
+                                                .color(Color32::from_rgb(186, 200, 228)),
                                         )
                                         .wrap(),
                                     );
@@ -2610,6 +2644,7 @@ impl PauseApp {
                                 ui.add_space(8.0);
                             }
                         });
+                    paint_glass_specular(ui, lim_card.response.rect, 12.0);
                 }
                 PrivacySubTab::License => {
                     Self::render_doc_card(
@@ -2630,22 +2665,18 @@ impl PauseApp {
     }
 
     fn render_doc_card(ui: &mut egui::Ui, heading: &str, body: &str, monospace: bool) {
-        Frame::new()
-            .fill(Color32::from_rgb(24, 28, 35))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(20, 16))
-            .show(ui, |ui| {
-                ui.label(RichText::new(heading).size(15.0).strong());
-                ui.add_space(8.0);
-                let mut rt = RichText::new(body)
-                    .size(if monospace { 11.5 } else { 12.5 })
-                    .color(Color32::from_rgb(195, 204, 218));
-                if monospace {
-                    rt = rt.monospace();
-                }
-                ui.add(egui::Label::new(rt).wrap());
-            });
+        let card = glass_card_frame(Margin::symmetric(20, 16)).show(ui, |ui| {
+            ui.label(RichText::new(heading).size(15.0).strong());
+            ui.add_space(8.0);
+            let mut rt = RichText::new(body)
+                .size(if monospace { 11.5 } else { 12.5 })
+                .color(Color32::from_rgb(210, 222, 245));
+            if monospace {
+                rt = rt.monospace();
+            }
+            ui.add(egui::Label::new(rt).wrap());
+        });
+        paint_glass_specular(ui, card.response.rect, 12.0);
     }
 }
 
@@ -2726,9 +2757,9 @@ fn icon_button(ui: &mut egui::Ui, enabled: bool, style: IconButtonStyle<'_>) -> 
             style.fill
         };
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(6), bg);
+        painter.rect_filled(rect, CornerRadius::same(8), bg);
         if style.stroke != Stroke::NONE {
-            painter.rect_stroke(rect, CornerRadius::same(6), style.stroke, StrokeKind::Inside);
+            painter.rect_stroke(rect, CornerRadius::same(8), style.stroke, StrokeKind::Inside);
         }
 
         let fg = if enabled {
@@ -2758,20 +2789,163 @@ fn icon_button(ui: &mut egui::Ui, enabled: bool, style: IconButtonStyle<'_>) -> 
 }
 
 fn render_trigger_badge(ui: &mut egui::Ui, trigger_name: &str) {
-    let (bg, fg) = match trigger_name {
-        "Shutdown" => (Color32::from_rgb(42, 30, 18), Color32::from_rgb(245, 175, 65)),
-        "Sleep" => (Color32::from_rgb(24, 30, 48), Color32::from_rgb(125, 165, 245)),
-        "Hibernate" => (Color32::from_rgb(20, 36, 46), Color32::from_rgb(100, 210, 235)),
-        "Auto Checkpoint" => (Color32::from_rgb(34, 28, 46), Color32::from_rgb(180, 150, 245)),
-        _ => (Color32::from_rgb(22, 38, 38), Color32::from_rgb(45, 212, 191)),
+    let (bg, fg, border) = match trigger_name {
+        "Shutdown" => (
+            Color32::from_rgba_unmultiplied(251, 146, 60, 34),
+            Color32::from_rgb(253, 186, 116),
+            Color32::from_rgba_unmultiplied(251, 146, 60, 95),
+        ),
+        "Sleep" => (
+            Color32::from_rgba_unmultiplied(96, 165, 250, 34),
+            Color32::from_rgb(147, 197, 253),
+            Color32::from_rgba_unmultiplied(96, 165, 250, 95),
+        ),
+        "Hibernate" => (
+            Color32::from_rgba_unmultiplied(56, 189, 248, 34),
+            Color32::from_rgb(125, 211, 252),
+            Color32::from_rgba_unmultiplied(56, 189, 248, 95),
+        ),
+        "Auto Checkpoint" => (
+            Color32::from_rgba_unmultiplied(192, 132, 252, 34),
+            Color32::from_rgb(216, 180, 254),
+            Color32::from_rgba_unmultiplied(192, 132, 252, 95),
+        ),
+        _ => (
+            Color32::from_rgba_unmultiplied(125, 211, 252, 30),
+            Color32::from_rgb(186, 230, 253),
+            Color32::from_rgba_unmultiplied(125, 211, 252, 95),
+        ),
     };
     Frame::new()
         .fill(bg)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 2))
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(trigger_name).size(10.5).strong().color(fg));
         });
+}
+
+fn load_brand_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    const RGBA: &[u8] = include_bytes!("../assets/pause-64.rgba");
+    let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], RGBA);
+    ctx.load_texture("pause_brand_icon", img, egui::TextureOptions::LINEAR)
+}
+
+fn glass_card_frame(inner_margin: Margin) -> Frame {
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(26, 29, 35, 175))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+        ))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 105),
+        })
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(inner_margin)
+}
+
+fn paint_glass_specular(ui: &egui::Ui, rect: Rect, corner_radius: f32) {
+    if !ui.is_rect_visible(rect) || rect.width() < corner_radius * 2.5 {
+        return;
+    }
+    let y = rect.top() + 1.0;
+    let x0 = rect.left() + corner_radius;
+    let x1 = rect.right() - corner_radius;
+    if x1 > x0 {
+        ui.painter().line_segment(
+            [egui::Pos2::new(x0, y), egui::Pos2::new(x1, y)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 58)),
+        );
+    }
+}
+
+fn paint_window_dots(ui: &mut egui::Ui, alpha: u8) {
+    let dot_size = 5.5;
+    let gap = 4.0;
+    let total_w = dot_size * 3.0 + gap * 2.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 12.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let cy = rect.center().y;
+        let fill = Color32::from_rgba_unmultiplied(235, 245, 255, alpha);
+        for i in 0..3 {
+            let cx = rect.left() + dot_size * 0.5 + (i as f32) * (dot_size + gap);
+            painter.circle_filled(egui::Pos2::new(cx, cy), dot_size * 0.5, fill);
+        }
+    }
+}
+
+fn paint_soft_glow(painter: &egui::Painter, center: egui::Pos2, radius: f32, rgb: (u8, u8, u8), max_alpha: u8) {
+    let steps = 7;
+    for i in (1..=steps).rev() {
+        let t = i as f32 / steps as f32;
+        let r = radius * t;
+        let falloff = (1.0 - t * 0.88).max(0.0);
+        let a = ((max_alpha as f32) * falloff * falloff).round() as u8;
+        if a > 0 {
+            painter.circle_filled(center, r, Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, a));
+        }
+    }
+}
+
+fn paint_glassmorphic_backdrop(ui: &egui::Ui) {
+    let rect = ui.max_rect();
+    if !rect.is_positive() {
+        return;
+    }
+    let painter = ui.ctx().layer_painter(egui::LayerId::background());
+
+    // Deep muted charcoal-graphite gradient mesh (low saturation, high depth)
+    let mut mesh = egui::Mesh::default();
+    let tl = rect.left_top();
+    let tr = rect.right_top();
+    let br = rect.right_bottom();
+    let bl = rect.left_bottom();
+
+    mesh.colored_vertex(tl, Color32::from_rgb(23, 25, 31));
+    mesh.colored_vertex(tr, Color32::from_rgb(19, 21, 26));
+    mesh.colored_vertex(br, Color32::from_rgb(14, 15, 19));
+    mesh.colored_vertex(bl, Color32::from_rgb(11, 12, 16));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+
+    // Whisper-soft low-saturation ambient light behind the frosted glass panes
+    let w = rect.width();
+    let h = rect.height();
+    paint_soft_glow(
+        &painter,
+        egui::Pos2::new(rect.left() + w * 0.45, rect.top() + h * 0.14),
+        w * 0.36,
+        (140, 165, 195),
+        14,
+    );
+    paint_soft_glow(
+        &painter,
+        egui::Pos2::new(rect.left() + w * 0.18, rect.top() + h * 0.56),
+        w * 0.32,
+        (160, 148, 156),
+        9,
+    );
+    paint_soft_glow(
+        &painter,
+        egui::Pos2::new(rect.left() + w * 0.54, rect.top() + h * 0.80),
+        w * 0.34,
+        (132, 148, 158),
+        9,
+    );
+    paint_soft_glow(
+        &painter,
+        egui::Pos2::new(rect.left() + w * 0.85, rect.top() + h * 0.72),
+        w * 0.36,
+        (138, 144, 172),
+        11,
+    );
 }
 
 fn app_badge_style(w: &WindowEntry) -> (&'static str, Color32, Color32) {
@@ -2783,20 +2957,20 @@ fn app_badge_style(w: &WindowEntry) -> (&'static str, Color32, Color32) {
 
     match &w.app_kind {
         AppKind::Browser { flavor, .. } => match flavor {
-            BrowserFlavor::Chrome => ("Chrome", Color32::from_rgb(26, 38, 56), Color32::from_rgb(120, 180, 250)),
-            BrowserFlavor::Brave => ("Brave", Color32::from_rgb(52, 28, 22), Color32::from_rgb(251, 146, 80)),
-            BrowserFlavor::Edge => ("Edge", Color32::from_rgb(20, 42, 48), Color32::from_rgb(80, 205, 225)),
-            BrowserFlavor::Firefox => ("Firefox", Color32::from_rgb(54, 30, 20), Color32::from_rgb(255, 150, 75)),
-            BrowserFlavor::Other => ("Browser", Color32::from_rgb(28, 36, 48), Color32::from_rgb(160, 185, 220)),
+            BrowserFlavor::Chrome => ("Chrome", Color32::from_rgba_unmultiplied(96, 165, 250, 38), Color32::from_rgb(165, 210, 255)),
+            BrowserFlavor::Brave => ("Brave", Color32::from_rgba_unmultiplied(251, 146, 60, 38), Color32::from_rgb(253, 186, 116)),
+            BrowserFlavor::Edge => ("Edge", Color32::from_rgba_unmultiplied(56, 189, 248, 38), Color32::from_rgb(125, 222, 255)),
+            BrowserFlavor::Firefox => ("Firefox", Color32::from_rgba_unmultiplied(251, 113, 60, 40), Color32::from_rgb(253, 178, 120)),
+            BrowserFlavor::Other => ("Browser", Color32::from_rgba_unmultiplied(148, 163, 184, 34), Color32::from_rgb(205, 220, 242)),
         },
-        AppKind::VSCode => ("VSCode", Color32::from_rgb(22, 38, 58), Color32::from_rgb(96, 175, 250)),
-        AppKind::WindowsTerminal => ("Terminal", Color32::from_rgb(32, 34, 42), Color32::from_rgb(200, 210, 225)),
-        AppKind::EditorWithFile => ("Editor", Color32::from_rgb(36, 30, 50), Color32::from_rgb(190, 155, 245)),
+        AppKind::VSCode => ("VSCode", Color32::from_rgba_unmultiplied(96, 165, 250, 38), Color32::from_rgb(147, 197, 253)),
+        AppKind::WindowsTerminal => ("Terminal", Color32::from_rgba_unmultiplied(226, 232, 240, 28), Color32::from_rgb(226, 235, 250)),
+        AppKind::EditorWithFile => ("Editor", Color32::from_rgba_unmultiplied(192, 132, 252, 38), Color32::from_rgb(216, 180, 254)),
         AppKind::Generic => match exe_lower.as_str() {
-            "firefox.exe" => ("Firefox", Color32::from_rgb(54, 30, 20), Color32::from_rgb(255, 150, 75)),
-            "explorer.exe" => ("Explorer", Color32::from_rgb(46, 38, 20), Color32::from_rgb(245, 195, 75)),
-            "antigravity.exe" => ("Antigravity", Color32::from_rgb(20, 42, 42), Color32::from_rgb(75, 220, 200)),
-            _ => ("App", Color32::from_rgb(32, 36, 44), Color32::from_rgb(165, 178, 198)),
+            "firefox.exe" => ("Firefox", Color32::from_rgba_unmultiplied(251, 113, 60, 40), Color32::from_rgb(253, 178, 120)),
+            "explorer.exe" => ("Explorer", Color32::from_rgba_unmultiplied(250, 204, 21, 36), Color32::from_rgb(253, 224, 110)),
+            "antigravity.exe" => ("Antigravity", Color32::from_rgba_unmultiplied(45, 212, 191, 36), Color32::from_rgb(140, 242, 228)),
+            _ => ("App", Color32::from_rgba_unmultiplied(255, 255, 255, 22), Color32::from_rgb(198, 210, 234)),
         },
     }
 }
