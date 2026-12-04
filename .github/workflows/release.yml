@@ -31,6 +31,22 @@ jobs:
       - name: Build Release Binary
         run: cargo build --release --locked
 
+      - name: Ensure Inno Setup (ISCC) is available
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found after installation."
+          }
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Package Portable Archive & Installer
         shell: pwsh
         run: |
@@ -42,8 +58,9 @@ jobs:
           Copy-Item LICENSE, PRIVACY.md, TERMS.md, THIRD_PARTY_NOTICES.md, README.md, CHANGELOG.md dist/portable/
           Compress-Archive -Path dist/portable/* -DestinationPath "dist/Pause-$tag-windows-x64-portable.zip" -Force
 
-          if (Get-Command iscc -ErrorAction SilentlyContinue) {
-            iscc "/DAppVersion=$ver" /O"dist" installer/pause.iss
+          & "$env:ISCC_PATH" "/DAppVersion=$ver" /O"dist" installer/pause.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup failed with exit code $LASTEXITCODE"
           }
 
           Get-ChildItem dist -File | Where-Object { $_.Extension -in '.zip', '.exe' } | ForEach-Object {
