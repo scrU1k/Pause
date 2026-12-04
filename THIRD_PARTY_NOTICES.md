@@ -7,7 +7,7 @@ Pause bundles the following open-source font assets and Rust crate dependencies 
 
 ## Bundled Fonts
 
-- **Fredoka** (`assets/fonts/Fredoka-Regular.ttf`, `assets/fonts/Fredoka-Medium.ttf`)
+- **Fredoka** (`assets/fonts/Fredoka-Regular.ttf`)
   - Copyright 2016 The Fredoka Project Authors (`https://github.com/hafontia/Fredoka-One`)
   - License: **SIL Open Font License, Version 1.1 (`OFL-1.1`)**
   - Full font license text: [assets/fonts/OFL.txt](assets/fonts/OFL.txt)

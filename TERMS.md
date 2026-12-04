@@ -32,10 +32,10 @@ You are solely responsible for:
 Because Pause operates within standard Windows user-mode security boundaries and third-party application APIs, certain failures or partial restorations are expected by architecture:
 
 1. **No Elevation / UIPI Bypass:** Running as a standard user (`asInvoker`), Pause cannot always inspect command lines or reposition windows owned by elevated (*Run as Administrator*) processes due to Windows User Interface Privilege Isolation (UIPI).
-2. **Non-CDP Browser Fallback Timing:** When browsers run without `--remote-debugging-port`, Pause relies on read-only local session files flushed periodically by the browser. Un-flushed tabs, disabled startup session persistence, or sandboxed Store/MSIX profile paths may result in empty or delayed tab lists.
+2. **Non-CDP Browser Fallback Timing:** When browsers run without `--remote-debugging-port`, Pause relies on read-only local session files flushed periodically by the browser (including standard and MSIX/Store Firefox profile paths). Un-flushed tabs or disabled startup session persistence may result in empty or delayed tab lists.
 3. **Chromium Split Tabs & Tab Groups:** Re-launching windows via `--new-window` restores window boundaries and tab order accurately, but internal browser split-tab panes, tab groups, and live YouTube timestamps without CDP cannot be reproduced via CLI flags.
 4. **Windows Shutdown Timing (`WM_QUERYENDSESSION`):** Windows grants applications a strictly limited time window during shutdown/restart; forced or abrupt power loss can interrupt capture, in which case only your most recent dirty-checked auto-checkpoint is preserved.
-5. **Virtual Desktops & UWP/Complex Apps:** Windows COM `IVirtualDesktopManager` requires target windows to exist on the current user session desktop; heavily asynchronous apps, splash-screen launchers, or multi-instance UWP wrappers may finish opening after Pause's placement window timeout.
+5. **Virtual Desktops & UWP/Complex Apps:** Windows' public COM `IVirtualDesktopManager` only moves windows onto **existing** virtual desktops and cannot recreate virtual desktops deleted after a snapshot (windows from deleted desktops stay on the active desktop). Heavily asynchronous apps, splash-screen launchers, or multi-instance UWP wrappers may finish opening after Pause's placement window timeout.
 
 ---
 

@@ -9,6 +9,7 @@ use tray_icon::{
     TrayIcon, TrayIconBuilder,
 };
 use windows::core::PCWSTR;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_TIP, NIM_ADD, NIM_DELETE,
     NOTIFYICONDATAW,
@@ -157,7 +158,13 @@ pub fn notify(title: &str, body: &str) {
             dwInfoFlags: NIIF_INFO,
             ..Default::default()
         };
-        if let Ok(icon) = LoadIconW(None, IDI_APPLICATION) {
+        let app_icon = GetModuleHandleW(None).ok().and_then(|hmod| {
+            // MAKEINTRESOURCEW(1): winres::set_icon embeds the primary app icon at integer ID 1.
+            LoadIconW(Some(&hmod.into()), PCWSTR(std::ptr::without_provenance(1))).ok()
+        });
+        if let Some(icon) = app_icon {
+            nid.hIcon = icon;
+        } else if let Ok(icon) = LoadIconW(None, IDI_APPLICATION) {
             nid.hIcon = icon;
         }
         fill_wide_buf(&mut nid.szTip, "Pause");

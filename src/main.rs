@@ -315,7 +315,7 @@ fn run(args: &[String]) -> anyhow::Result<()> {
                 return Ok(());
             }
             "help" | "--help" | "-h" => {
-                println!("Pause - Windows Session Snapshot\n");
+                println!("Pause v{} - Windows Session Snapshot\n", env!("CARGO_PKG_VERSION"));
                 println!("Usage:");
                 println!("  pause                    Launch the interactive GUI dashboard (default)");
                 println!("  pause snapshot           Capture current window/app state and save snapshot");
@@ -323,7 +323,12 @@ fn run(args: &[String]) -> anyhow::Result<()> {
                 println!("  pause restore [latest] [--conflict=skip|focus|relaunch]");
                 println!("  pause restore <path>     Restore from a specific snapshot JSON");
                 println!("  pause tray               Run as system tray background daemon only");
+                println!("  pause --version          Print version information");
                 println!("  pause help               Show this help message");
+                return Ok(());
+            }
+            "version" | "--version" | "-V" => {
+                println!("pause {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "gui" => {}

@@ -42,11 +42,15 @@ enum PrivacySubTab {
 const KNOWN_LIMITATIONS: &[(&str, &str)] = &[
     (
         "Browser CDP vs Local Session-File Timing",
-        "Exact live tabs and YouTube playback timestamps require --remote-debugging-port. Without CDP, Pause reads only the single newest on-disk browser session file; tabs not yet flushed, profiles without 'Continue where you left off', or sandboxed Store/MSIX Firefox paths may yield empty tab lists. Incognito/Private windows are excluded by design.",
+        "Exact live tabs and YouTube playback timestamps require --remote-debugging-port. Without CDP, Pause reads only the single newest on-disk browser session file (including standard and MSIX/Store Firefox profiles); tabs not yet flushed or profiles without 'Continue where you left off' may yield empty tab lists. Incognito/Private windows are excluded by design.",
     ),
     (
         "Chromium Split Tabs & Tab Groups",
         "Restoring browsers via --new-window preserves separate windows and exact tab order, whereas internal Chromium split-tab panes, tab groups, and non-CDP playback timestamps cannot be reproduced via launch flags.",
+    ),
+    (
+        "Deleted Virtual Desktops (IVirtualDesktopManager)",
+        "Public Windows IVirtualDesktopManager COM can move restored windows onto existing virtual desktops, not recreate Task View desktops that were deleted since capture; windows from missing desktops stay on the active desktop.",
     ),
     (
         "Elevated (Administrator) Apps & UIPI",

@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Run Clippy & Tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Build Release Binary
+        run: cargo build --release --locked
+
+      - name: Package Portable Archive & Installer
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+
+          Copy-Item target/release/pause.exe dist/portable/pause.exe
+          Copy-Item LICENSE, PRIVACY.md, TERMS.md, THIRD_PARTY_NOTICES.md, README.md, CHANGELOG.md dist/portable/
+          Compress-Archive -Path dist/portable/* -DestinationPath "dist/Pause-$tag-windows-x64-portable.zip" -Force
+
+          if (Get-Command iscc -ErrorAction SilentlyContinue) {
+            iscc "/DAppVersion=$ver" /O"dist" installer/pause.iss
+          }
+
+          Get-ChildItem dist -File | Where-Object { $_.Extension -in '.zip', '.exe' } | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+
+      - name: Attest Build Provenance (Portable & Installer)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.exe
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Pause-*.zip
+            dist/Pause-*-Setup.exe
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

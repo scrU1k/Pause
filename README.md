@@ -37,11 +37,22 @@ Pause solves this without heavy runtimes, background cloud sync, or brittle VM h
 1. **Enumeration & Filtering**: Pause enumerates interactive top-level windows via `EnumDesktopWindows`, reads placement (`Normal`, `Minimized`, `Maximized`) and monitor topology, filters out OS shell/background surfaces and user-excluded executables (`excluded_exes`), and resolves virtual desktop GUIDs via `IVirtualDesktopManager`.
 2. **Process & Browser Enrichment**: Using read-only `NtQueryInformationProcess` PEB inspection, Pause extracts launch arguments and working directories for standard-user processes. Browsers are enriched via loopback DevTools HTTP/WebSocket or read-only local session recovery files.
 3. **Redaction & Atomic Persistence**: Sensitive query tokens/passwords and sensitive CLI flags are masked with `[REDACTED]` (when `redact_secrets` is enabled), then written atomically via temp-file + `sync_all` + rename into `%APPDATA%\Pause\sessions\`.
-4. **Verified Restore**: On restore, Pause creates/maps virtual desktops as needed, launches selected apps and `--new-window` browser sessions, polls for window handles, scales coordinates across monitor DPI/bounds if needed, and assigns each window to its target virtual desktop.
+4. **Verified Restore**: On restore, Pause launches selected apps and `--new-window` browser sessions, polls for window handles, scales coordinates across monitor DPI/bounds if needed, and moves windows back onto their existing Windows 11 virtual desktops via `MoveWindowToDesktop`.
 
 ---
 
 ## Quick Start
+
+### Install (Prebuilt Releases)
+
+Download either the per-user installer (`Pause-v*-windows-x64-Setup.exe`, installs into `%LOCALAPPDATA%\Programs\Pause\`) or the portable archive (`Pause-v*-windows-x64-portable.zip`) from [GitHub Releases](https://github.com/scrU1k/Pause/releases).
+
+> **Note on Windows Defender SmartScreen (Unsigned Open-Source Binary):**  
+> Prebuilt releases are compiled directly from source via GitHub Actions with verifiable **Build Provenance Attestations** and `SHA256SUMS.txt`, but are **not Authenticode code-signed** with a commercial certificate. Windows SmartScreen may show *"Windows protected your PC"* until the binary builds reputation. You can verify the downloaded file hash with:
+> ```powershell
+> Get-FileHash .\Pause-*.zip -Algorithm SHA256
+> ```
+> Or build locally from source below.
 
 ### Build from Source
 
@@ -83,7 +94,8 @@ Launch `target\release\pause.exe` directly from File Explorer or a terminal:
 # Run in the background system tray only
 .\pause.exe tray
 
-# Show CLI usage
+# Show version or CLI usage
+.\pause.exe --version
 .\pause.exe help
 ```
 
@@ -113,7 +125,8 @@ All application data is stored locally under `%APPDATA%\Pause\`:
 
 Pause operates strictly within standard Windows user-mode boundaries (`asInvoker`, 100% offline):
 
-- **Non-CDP Browser Fallback Timing**: Without `--remote-debugging-port`, Pause reads only the single newest on-disk browser session recovery file (`Sessions/Session_*` or Firefox `recovery.jsonlz4`). Tabs not yet flushed to disk, profiles without *"Continue where you left off"*, or sandboxed Store/MSIX Firefox profile paths may yield incomplete or empty tab lists.
+- **Non-CDP Browser Fallback Timing**: Without `--remote-debugging-port`, Pause reads only the single newest on-disk browser session recovery file (`Sessions/Session_*` or Firefox `recovery.jsonlz4` across standard and Microsoft Store/MSIX profile paths). Tabs not yet flushed to disk or profiles without *"Continue where you left off"* may still yield incomplete or empty tab lists.
+- **Deleted Virtual Desktops (`IVirtualDesktopManager`)**: Windows' public `IVirtualDesktopManager` COM interface only allows moving windows onto **existing** virtual desktops; it cannot recreate deleted Windows 11 Task View desktops. If a snapshot's desktop GUID no longer exists on restore, Windows places the restored window on the currently active desktop.
 - **Chromium Split Tabs & Tab Groups**: Restoring browsers via `--new-window` preserves separate windows and tab order, whereas internal browser split-tab panes, tab groups, and non-CDP playback timestamps cannot be reproduced through launch flags.
 - **Elevated (Administrator) Apps & UIPI**: Because Pause runs un-elevated (`asInvoker`), Windows User Interface Privilege Isolation (UIPI) blocks inspecting command lines or moving/repositioning windows owned by Run-as-Administrator processes.
 - **Shutdown Grace Window (`WM_QUERYENDSESSION`)**: Windows grants applications a short grace period during shutdown or restart. Forced restarts or sudden power loss can interrupt capture, in which case Pause falls back to the latest auto-checkpoint.

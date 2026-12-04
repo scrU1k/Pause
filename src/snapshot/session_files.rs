@@ -334,6 +334,42 @@ fn parse_snss_nav_pickle(payload: &[u8]) -> Option<(i32, i32, String, String)> {
 
 // ─── Firefox recovery.jsonlz4 parser ──────────────────────────────────────────
 
+fn firefox_profile_roots() -> Vec<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    firefox_profile_roots_from(appdata.as_deref(), local.as_deref())
+}
+
+fn firefox_profile_roots_from(appdata: Option<&Path>, localappdata: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(roaming) = appdata {
+        let standard = roaming.join("Mozilla/Firefox/Profiles");
+        if standard.is_dir() {
+            roots.push(standard);
+        }
+    }
+    if let Some(local) = localappdata {
+        let packages = local.join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&packages) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                let is_firefox_pkg = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_ascii_lowercase().starts_with("mozilla.firefox_"))
+                    .unwrap_or(false);
+                if is_firefox_pkg && path.is_dir() {
+                    let msix_profiles = path.join("LocalCache/Roaming/Mozilla/Firefox/Profiles");
+                    if msix_profiles.is_dir() {
+                        roots.push(msix_profiles);
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
 fn read_firefox_session(cmdline_args: &[String]) -> Vec<LocalBrowserWindow> {
     let mut profile_hint: Option<String> = None;
     let mut iter = cmdline_args.iter().skip(1);
@@ -345,16 +381,10 @@ fn read_firefox_session(cmdline_args: &[String]) -> Vec<LocalBrowserWindow> {
         }
     }
 
-    let appdata = std::env::var("APPDATA").unwrap_or_default();
-    if appdata.trim().is_empty() {
-        return vec![];
-    }
-    let profiles_dir = PathBuf::from(appdata).join("Mozilla/Firefox/Profiles");
-    let Ok(entries) = std::fs::read_dir(&profiles_dir) else {
-        return vec![];
-    };
-
-    let mut recovery_files: Vec<PathBuf> = entries
+    let mut recovery_files: Vec<PathBuf> = firefox_profile_roots()
+        .into_iter()
+        .filter_map(|profiles_dir| std::fs::read_dir(&profiles_dir).ok())
+        .flatten()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.is_dir())
@@ -644,5 +674,25 @@ mod tests {
         assert_eq!(wins[0].tabs.len(), 2);
         assert!(!wins[0].tabs[0].is_active);
         assert!(wins[0].tabs[1].is_active);
+    }
+
+    #[test]
+    fn discovers_standard_and_msix_firefox_profile_roots() {
+        let base = std::env::temp_dir().join(format!("pause_ff_roots_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let appdata = base.join("Roaming");
+        let local = base.join("Local");
+
+        let std_profiles = appdata.join("Mozilla/Firefox/Profiles");
+        let msix_profiles =
+            local.join("Packages/Mozilla.Firefox_n80bbvh6b1yt2/LocalCache/Roaming/Mozilla/Firefox/Profiles");
+        std::fs::create_dir_all(&std_profiles).unwrap();
+        std::fs::create_dir_all(&msix_profiles).unwrap();
+
+        let roots = firefox_profile_roots_from(Some(&appdata), Some(&local));
+        assert!(roots.contains(&std_profiles));
+        assert!(roots.contains(&msix_profiles));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
