@@ -1,13 +1,22 @@
-// tray.rs — system tray icon and right-click context menu
+// tray.rs — system tray icon, right-click context menu, and Windows balloon notifications
 
 use crate::store::SessionMeta;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use tracing::info;
 use tray_icon::{
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     TrayIcon, TrayIconBuilder,
 };
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, LoadIconW, IDI_APPLICATION, WS_OVERLAPPED,
+};
 
-/// Commands emitted from the tray menu to the main event loop.
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
     OpenDashboard,
@@ -77,7 +86,6 @@ fn build_menu(sessions: &[SessionMeta]) -> anyhow::Result<(Menu, Vec<(String, Tr
     Ok((menu, commands))
 }
 
-/// Build and return the tray icon. Keep the returned `TrayIcon` alive.
 pub fn build_tray(
     sessions: &[SessionMeta],
 ) -> anyhow::Result<(TrayIcon, Vec<(String, TrayCommand)>)> {
@@ -93,7 +101,6 @@ pub fn build_tray(
     Ok((tray, commands))
 }
 
-/// Rebuild the tray context menu dynamically when snapshots change.
 pub fn rebuild_menu(
     tray: &TrayIcon,
     sessions: &[SessionMeta],
@@ -103,7 +110,6 @@ pub fn rebuild_menu(
     Ok(commands)
 }
 
-/// Resolve a MenuEvent id to a TrayCommand.
 pub fn resolve_command(event_id: &str, commands: &[(String, TrayCommand)]) -> Option<TrayCommand> {
     commands
         .iter()
@@ -111,9 +117,59 @@ pub fn resolve_command(event_id: &str, commands: &[(String, TrayCommand)]) -> Op
         .map(|(_, cmd)| cmd.clone())
 }
 
-/// Log a tray status notification.
+fn fill_wide_buf<const N: usize>(buf: &mut [u16; N], s: &str) {
+    let encoded: Vec<u16> = OsStr::new(s).encode_wide().collect();
+    let len = encoded.len().min(N.saturating_sub(1));
+    buf[..len].copy_from_slice(&encoded[..len]);
+    buf[len] = 0;
+}
+
+/// Show a real non-blocking Windows notification balloon via `Shell_NotifyIconW` (`NIF_INFO`).
 pub fn notify(title: &str, body: &str) {
     info!("[Notification] {title}: {body}");
+    let title = title.to_string();
+    let body = body.to_string();
+
+    std::thread::spawn(move || unsafe {
+        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let Ok(hwnd) = CreateWindowExW(
+            Default::default(),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR::null(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        ) else {
+            return;
+        };
+
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 0x5041_5553,
+            uFlags: NIF_ICON | NIF_INFO | NIF_TIP,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        if let Ok(icon) = LoadIconW(None, IDI_APPLICATION) {
+            nid.hIcon = icon;
+        }
+        fill_wide_buf(&mut nid.szTip, "Pause");
+        fill_wide_buf(&mut nid.szInfoTitle, &title);
+        fill_wide_buf(&mut nid.szInfo, &body);
+
+        if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        let _ = DestroyWindow(hwnd);
+    });
 }
 
 fn load_icon() -> anyhow::Result<tray_icon::Icon> {

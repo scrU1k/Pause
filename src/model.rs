@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 // Top-level snapshot
 // ─────────────────────────────────────────────────────────────
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
@@ -18,8 +18,17 @@ pub struct SessionSnapshot {
     pub captured_at: DateTime<Local>,
     /// What caused this snapshot to be taken.
     pub trigger: SnapshotTrigger,
+    /// Optional user-assigned workspace name (e.g., "Thesis Writing").
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Pinned snapshots are exempt from retention rotation.
+    #[serde(default)]
+    pub pinned: bool,
     /// Failsafe field: written before restore begins, cleared on completion.
     pub restore_status: RestoreStatus,
+    /// Active display monitors at capture time (for cross-topology scaling).
+    #[serde(default)]
+    pub monitors: Vec<MonitorInfo>,
     /// Every virtual desktop that was open at capture time.
     pub virtual_desktops: Vec<VirtualDesktop>,
     /// All top-level windows captured, in z-order (front → back).
@@ -32,11 +41,22 @@ impl SessionSnapshot {
             schema_version: CURRENT_SCHEMA_VERSION,
             captured_at: Local::now(),
             trigger,
+            name: None,
+            pinned: false,
             restore_status: RestoreStatus::NotRestored,
+            monitors: Vec::new(),
             virtual_desktops: Vec::new(),
             windows: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub device_name: String,
+    pub work_rect: WindowRect,
+    pub is_primary: bool,
+    pub dpi: u32,
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -48,14 +68,13 @@ pub enum SnapshotTrigger {
     /// User clicked "Save State Now" in the tray menu.
     Manual,
     /// Auto-captured because Windows is shutting down / restarting.
-    /// ON by default.
     Shutdown,
     /// Auto-captured because the system is going to sleep.
-    /// OFF by default — opt-in only.
     Sleep,
     /// Auto-captured because the system is hibernating.
-    /// OFF by default — opt-in only.
     Hibernate,
+    /// Background dirty-checked periodic checkpoint for crash recovery.
+    AutoCheckpoint,
 }
 
 #[allow(dead_code)]
@@ -66,6 +85,7 @@ impl SnapshotTrigger {
             Self::Shutdown => "🔄",
             Self::Sleep => "💤",
             Self::Hibernate => "❄️",
+            Self::AutoCheckpoint => "⏱",
         }
     }
 
@@ -75,6 +95,7 @@ impl SnapshotTrigger {
             Self::Shutdown => "Shutdown",
             Self::Sleep => "Sleep",
             Self::Hibernate => "Hibernate",
+            Self::AutoCheckpoint => "Auto Checkpoint",
         }
     }
 
@@ -85,6 +106,7 @@ impl SnapshotTrigger {
             Self::Shutdown => "shutdown",
             Self::Sleep => "sleep",
             Self::Hibernate => "hibernate",
+            Self::AutoCheckpoint => "autosave",
         }
     }
 }
@@ -119,7 +141,6 @@ pub struct VirtualDesktop {
     /// "01234567-89ab-cdef-0123-456789abcdef"
     pub id: String,
     /// User-visible name (Windows 11 lets users rename desktops).
-    /// We capture it but cannot restore it via COM.
     pub name: Option<String>,
     /// 0-based position in the Task View strip.
     pub index: usize,
@@ -128,6 +149,14 @@ pub struct VirtualDesktop {
 // ─────────────────────────────────────────────────────────────
 // Window entry
 // ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TabCaptureSource {
+    #[default]
+    None,
+    Cdp,
+    LocalSessionFile,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowEntry {
@@ -148,9 +177,14 @@ pub struct WindowEntry {
     pub placement: WindowPlacement,
     /// App-specific category — drives restoration logic.
     pub app_kind: AppKind,
-    /// Browser tabs, populated only for AppKind::Browser entries
-    /// where CDP was reachable.
+    /// Browser tabs, populated for AppKind::Browser entries via CDP or local session files.
     pub browser_tabs: Option<Vec<BrowserTab>>,
+    /// CDP browser window ID grouping tabs belonging to this OS browser window.
+    #[serde(default)]
+    pub browser_window_id: Option<i64>,
+    /// How `browser_tabs` were obtained.
+    #[serde(default)]
+    pub tab_capture_source: TabCaptureSource,
     /// For editor apps: the file open in this window, if determinable.
     pub open_file: Option<String>,
 }
@@ -190,10 +224,8 @@ pub enum WindowPlacement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AppKind {
     /// A Chromium-based browser (Chrome, Brave, Edge).
-    /// `cdp_port` is set when we found an active DevToolsActivePort file.
     Browser {
         cdp_port: Option<u16>,
-        /// Browser flavour for icon / label purposes only.
         flavor: BrowserFlavor,
     },
     /// Visual Studio Code — restores its own state; we pass the workspace arg.
@@ -201,7 +233,6 @@ pub enum AppKind {
     /// Windows Terminal — has its own persistedWindowLayout mechanism.
     WindowsTerminal,
     /// Any app that accepts a file path as the first CLI argument.
-    /// We detect open files from the window title or file handles.
     EditorWithFile,
     /// Everything else — restore by exe path + cmdline only.
     Generic,
@@ -212,11 +243,12 @@ pub enum BrowserFlavor {
     Chrome,
     Brave,
     Edge,
+    Firefox,
     Other,
 }
 
 // ─────────────────────────────────────────────────────────────
-// Browser tab (from CDP)
+// Browser tab (from CDP or local session file)
 // ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,8 +260,42 @@ pub struct BrowserTab {
     /// CDP target / window ID.
     pub cdp_target_id: String,
     /// For YouTube tabs: `video.currentTime` in seconds, injected via CDP.
-    /// On restore the URL becomes `...?t=<seconds>s`.
     pub youtube_timestamp_secs: Option<f64>,
     /// True when this tab was the active/focused tab in its window.
     pub is_active: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_snapshot_deserializes_with_v2_defaults() {
+        let v1_json = r#"{
+            "schema_version": 1,
+            "captured_at": "2026-11-22T19:54:30+05:30",
+            "trigger": "Manual",
+            "restore_status": "NotRestored",
+            "virtual_desktops": [],
+            "windows": [{
+                "title": "Test",
+                "exe_path": "C:\\Windows\\System32\\notepad.exe",
+                "cmdline_args": [],
+                "working_dir": null,
+                "desktop_id": "00000000-0000-0000-0000-000000000000",
+                "rect": {"left": 0, "top": 0, "right": 500, "bottom": 400},
+                "placement": "Normal",
+                "app_kind": "Generic",
+                "browser_tabs": null,
+                "open_file": null
+            }]
+        }"#;
+        let snap: SessionSnapshot = serde_json::from_str(v1_json).unwrap();
+        assert_eq!(snap.schema_version, 1);
+        assert_eq!(snap.name, None);
+        assert!(!snap.pinned);
+        assert!(snap.monitors.is_empty());
+        assert_eq!(snap.windows[0].browser_window_id, None);
+        assert_eq!(snap.windows[0].tab_capture_source, TabCaptureSource::None);
+    }
 }

@@ -1,13 +1,15 @@
-// store.rs — atomic session persistence, rotation, and listing
+// store.rs — atomic session persistence, pinning/naming, rotation, and listing
 
 use crate::config::{sessions_dir, Config};
 use crate::model::{SessionSnapshot, CURRENT_SCHEMA_VERSION};
+use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{info, warn};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_AUTOSAVE_CHECKPOINTS: usize = 2;
 
 /// Atomically write `bytes` to `path` via a unique temporary file in the same
 /// directory, flushed with `sync_all`, then renamed over the target.
@@ -40,7 +42,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         return Err(e);
     }
 
-    // Retry briefly on transient Windows AV/Explorer sharing/access violations.
     let mut last_err = None;
     for attempt in 0..4 {
         match std::fs::rename(&tmp_path, path) {
@@ -76,7 +77,6 @@ pub fn save_snapshot_in_dir(
     let ts = snap.captured_at.format("%Y-%m-%d_%H-%M-%S");
     let slug = snap.trigger.slug();
 
-    // Avoid same-second filename collisions with zero-padded suffix for chronological sorting.
     let mut path = dir.join(format!("{ts}_{slug}.json"));
     let mut suffix = 1usize;
     while path.exists() {
@@ -93,7 +93,23 @@ pub fn save_snapshot_in_dir(
     Ok(path)
 }
 
-/// List all saved sessions, newest first.
+/// Update `name` and `pinned` fields in an existing snapshot file atomically.
+pub fn set_snapshot_metadata(
+    session_path: &Path,
+    name: Option<String>,
+    pinned: bool,
+) -> anyhow::Result<()> {
+    let raw = std::fs::read_to_string(session_path)?;
+    let mut v: serde_json::Value = serde_json::from_str(&raw)?;
+    let clean_name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    v["name"] = serde_json::to_value(clean_name)?;
+    v["pinned"] = serde_json::Value::Bool(pinned);
+    let json = serde_json::to_string_pretty(&v)?;
+    write_atomic(session_path, json.as_bytes())?;
+    Ok(())
+}
+
+/// List all saved sessions, newest first (pinned items keep chronological order with pin badge).
 pub fn list_sessions() -> Vec<SessionMeta> {
     list_sessions_in_dir(&sessions_dir())
 }
@@ -115,7 +131,6 @@ pub fn list_sessions_in_dir(dir: &Path) -> Vec<SessionMeta> {
         .filter_map(|e| SessionMeta::from_path(e.path()))
         .collect();
 
-    // Newest first.
     metas.sort_by(|a, b| b.filename.cmp(&a.filename));
     metas
 }
@@ -131,7 +146,17 @@ pub fn load_latest() -> anyhow::Result<(SessionSnapshot, PathBuf)> {
     load_session(&meta.path)
 }
 
-/// Load a snapshot from a specific path, validating schema version.
+/// Load the newest auto-checkpoint (or newest snapshot overall if no autosave exists).
+pub fn load_latest_checkpoint_meta() -> Option<SessionMeta> {
+    let sessions = list_sessions();
+    sessions
+        .iter()
+        .find(|m| m.is_autosave)
+        .cloned()
+        .or_else(|| sessions.into_iter().next())
+}
+
+/// Load a snapshot from a specific path, validating schema version (`1..=CURRENT_SCHEMA_VERSION`).
 pub fn load_session(path: &Path) -> anyhow::Result<(SessionSnapshot, PathBuf)> {
     let json = std::fs::read_to_string(path)?;
     let snap: SessionSnapshot = serde_json::from_str(&json)?;
@@ -144,7 +169,8 @@ pub fn load_session(path: &Path) -> anyhow::Result<(SessionSnapshot, PathBuf)> {
     Ok((snap, path.to_path_buf()))
 }
 
-/// Delete oldest sessions until we're at or below `config.max_sessions`.
+/// Delete oldest unpinned sessions beyond `config.max_sessions` and keep at most
+/// `MAX_AUTOSAVE_CHECKPOINTS` rolling auto-checkpoints separately.
 pub fn rotate_sessions(config: &Config) {
     rotate_sessions_in_dir(config, &sessions_dir());
 }
@@ -154,13 +180,33 @@ pub fn rotate_sessions_in_dir(config: &Config, dir: &Path) {
     // `list_sessions_in_dir` returns newest first; reverse for oldest first.
     metas.reverse();
 
+    // 1. Rotate auto-checkpoints independently (keep MAX_AUTOSAVE_CHECKPOINTS newest unpinned).
+    let autosaves: Vec<&SessionMeta> = metas.iter().filter(|m| m.is_autosave && !m.pinned).collect();
+    let mut auto_count = autosaves.len();
+    for meta in autosaves {
+        if auto_count <= MAX_AUTOSAVE_CHECKPOINTS {
+            break;
+        }
+        if crate::failsafe::is_restore_in_progress(&meta.path) {
+            continue;
+        }
+        if std::fs::remove_file(&meta.path).is_ok() {
+            info!("Rotated out old auto-checkpoint: {}", meta.path.display());
+            auto_count -= 1;
+        }
+    }
+
+    // 2. Rotate regular unpinned snapshots beyond `config.max_sessions`.
+    let regular_unpinned: Vec<&SessionMeta> = metas
+        .iter()
+        .filter(|m| !m.is_autosave && !m.pinned)
+        .collect();
     let max = config.max_sessions.clamp(3, 20);
-    let mut count = metas.len();
-    for meta in metas {
+    let mut count = regular_unpinned.len();
+    for meta in regular_unpinned {
         if count <= max {
             break;
         }
-        // Never silently prune a session holding an active/crashed restore sentinel.
         if crate::failsafe::is_restore_in_progress(&meta.path) {
             continue;
         }
@@ -174,7 +220,15 @@ pub fn rotate_sessions_in_dir(config: &Config, dir: &Path) {
     }
 }
 
-/// Lightweight metadata about a saved session (no full deserialization).
+#[derive(Deserialize, Default)]
+struct SessionHeaderPeek {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+}
+
+/// Lightweight metadata about a saved session.
 #[derive(Debug, Clone)]
 pub struct SessionMeta {
     pub path: PathBuf,
@@ -184,8 +238,14 @@ pub struct SessionMeta {
     pub label: String,
     /// Clean timestamp display for GUI cards without emoji: "22 Nov 2026 · 19:54:30"
     pub timestamp_display: String,
-    /// Clean trigger label: "Manual", "Shutdown", "Sleep", "Hibernate"
+    /// Clean trigger label: "Manual", "Shutdown", "Sleep", "Hibernate", "Auto Checkpoint"
     pub trigger_name: &'static str,
+    /// Optional custom workspace name.
+    pub name: Option<String>,
+    /// Whether this snapshot is pinned against rotation.
+    pub pinned: bool,
+    /// True for `autosave` periodic checkpoints.
+    pub is_autosave: bool,
     /// Icon prefix from trigger slug.
     #[allow(dead_code)]
     pub icon: &'static str,
@@ -194,7 +254,6 @@ pub struct SessionMeta {
 impl SessionMeta {
     pub fn from_path(path: PathBuf) -> Option<Self> {
         let filename = path.file_name()?.to_str()?.to_string();
-        // Parse: YYYY-MM-DD_HH-MM-SS_<trigger>[_<n>].json
         let stem = path.file_stem()?.to_str()?;
         let parts: Vec<&str> = stem.split('_').collect();
         if parts.len() < 3 || parts.len() > 4 {
@@ -206,14 +265,24 @@ impl SessionMeta {
 
         let date = parts[0];
         let date_parts: Vec<&str> = date.split('-').collect();
-        if date_parts.len() != 3 || date_parts[0].len() != 4 || date_parts[0].parse::<u32>().is_err() {
+        if date_parts.len() != 3 || date_parts[0].len() != 4 || date_parts[0].parse::<u32>().is_err()
+        {
             return None;
         }
         let year = date_parts[0];
         let month_name = match date_parts[1] {
-            "01" => "Jan", "02" => "Feb", "03" => "Mar", "04" => "Apr",
-            "05" => "May", "06" => "Jun", "07" => "Jul", "08" => "Aug",
-            "09" => "Sep", "10" => "Oct", "11" => "Nov", "12" => "Dec",
+            "01" => "Jan",
+            "02" => "Feb",
+            "03" => "Mar",
+            "04" => "Apr",
+            "05" => "May",
+            "06" => "Jun",
+            "07" => "Jul",
+            "08" => "Aug",
+            "09" => "Sep",
+            "10" => "Oct",
+            "11" => "Nov",
+            "12" => "Dec",
             _ => return None,
         };
         let day = date_parts[2];
@@ -222,7 +291,11 @@ impl SessionMeta {
         }
 
         let time_parts: Vec<&str> = parts[1].split('-').collect();
-        if time_parts.len() != 3 || time_parts.iter().any(|p| p.len() != 2 || p.parse::<u32>().is_err()) {
+        if time_parts.len() != 3
+            || time_parts
+                .iter()
+                .any(|p| p.len() != 2 || p.parse::<u32>().is_err())
+        {
             return None;
         }
         let hour = time_parts[0];
@@ -230,13 +303,19 @@ impl SessionMeta {
         let sec = time_parts[2];
 
         let trigger_slug = parts[2];
-        let (icon, trigger_name) = match trigger_slug {
-            "manual" => ("📌", "Manual"),
-            "shutdown" => ("🔄", "Shutdown"),
-            "sleep" => ("💤", "Sleep"),
-            "hibernate" => ("❄️", "Hibernate"),
+        let (icon, trigger_name, is_autosave) = match trigger_slug {
+            "manual" => ("📌", "Manual", false),
+            "shutdown" => ("🔄", "Shutdown", false),
+            "sleep" => ("💤", "Sleep", false),
+            "hibernate" => ("❄️", "Hibernate", false),
+            "autosave" => ("⏱", "Auto Checkpoint", true),
             _ => return None,
         };
+
+        let peek: SessionHeaderPeek = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
 
         let suffix = if parts.len() == 4 {
             format!(" (#{})", parts[3])
@@ -245,8 +324,14 @@ impl SessionMeta {
         };
 
         let timestamp_display = format!("{day} {month_name} {year} · {hour}:{min}:{sec}{suffix}");
+        let name_prefix = peek
+            .name
+            .as_ref()
+            .map(|n| format!("{n} — "))
+            .unwrap_or_default();
+        let pin_prefix = if peek.pinned { "★ " } else { "" };
         let label = format!(
-            "{icon} {day} {month_name} {year} {hour}:{min}:{sec} — {trigger_name}{suffix}"
+            "{pin_prefix}{icon} {name_prefix}{day} {month_name} {year} {hour}:{min}:{sec} — {trigger_name}{suffix}"
         );
 
         Some(SessionMeta {
@@ -255,6 +340,9 @@ impl SessionMeta {
             label,
             timestamp_display,
             trigger_name,
+            name: peek.name,
+            pinned: peek.pinned,
+            is_autosave,
             icon,
         })
     }
@@ -308,14 +396,13 @@ mod tests {
     }
 
     #[test]
-    fn rotation_ignores_unrelated_json_and_preserves_in_progress() {
+    fn rotation_preserves_pinned_and_separates_autosaves() {
         let dir = test_dir("rotate");
         let cfg = Config {
             max_sessions: 3,
             ..Default::default()
         };
 
-        // Unrelated JSON must survive rotation
         let foreign = dir.join("notes.json");
         std::fs::write(&foreign, "{}").unwrap();
 
@@ -324,16 +411,35 @@ mod tests {
         let p1 = dir.join("2026-01-01_10-00-00_manual.json");
         write_atomic(&p1, serde_json::to_string(&s1).unwrap().as_bytes()).unwrap();
 
-        for i in 2..=5 {
+        let mut s_pinned = SessionSnapshot::new(SnapshotTrigger::Manual);
+        s_pinned.pinned = true;
+        s_pinned.name = Some("Pinned Dev".to_string());
+        let p_pin = dir.join("2026-01-02_10-00-00_manual.json");
+        write_atomic(&p_pin, serde_json::to_string(&s_pinned).unwrap().as_bytes()).unwrap();
+
+        for i in 3..=6 {
             let s = SessionSnapshot::new(SnapshotTrigger::Manual);
             let p = dir.join(format!("2026-01-0{i}_10-00-00_manual.json"));
+            write_atomic(&p, serde_json::to_string(&s).unwrap().as_bytes()).unwrap();
+        }
+
+        // Save 4 autosaves; max 2 should remain without touching manual count
+        for i in 1..=4 {
+            let s = SessionSnapshot::new(SnapshotTrigger::AutoCheckpoint);
+            let p = dir.join(format!("2026-01-0{i}_11-00-00_autosave.json"));
             write_atomic(&p, serde_json::to_string(&s).unwrap().as_bytes()).unwrap();
         }
 
         rotate_sessions_in_dir(&cfg, &dir);
         assert!(foreign.exists());
         assert!(p1.exists(), "RestoreInProgress sentinel must not be rotated");
-        assert_eq!(list_sessions_in_dir(&dir).len(), 3);
+        assert!(p_pin.exists(), "Pinned snapshot must not be rotated");
+
+        let remaining = list_sessions_in_dir(&dir);
+        let autosave_count = remaining.iter().filter(|m| m.is_autosave).count();
+        let manual_count = remaining.iter().filter(|m| !m.is_autosave).count();
+        assert_eq!(autosave_count, 2);
+        assert_eq!(manual_count, 4); // 1 pinned + 3 unpinned max
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3,23 +3,60 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ConflictPolicy {
+    #[default]
+    Ask,
+    SkipRunning,
+    FocusExisting,
+    LaunchDuplicate,
+}
+
+impl ConflictPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask before restoring",
+            Self::SkipRunning => "Skip already-running apps",
+            Self::FocusExisting => "Focus existing windows",
+            Self::LaunchDuplicate => "Launch duplicates anyway",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_checkpoint_mins() -> u16 {
+    10
+}
+
+fn default_capture_hotkey() -> String {
+    "Ctrl+Alt+Shift+P".to_string()
+}
+
+fn default_excluded_exes() -> Vec<String> {
+    vec![
+        "discord.exe".to_string(),
+        "steamwebhelper.exe".to_string(),
+        "spotify.exe".to_string(),
+        "nvidia overlay.exe".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// Maximum number of session snapshots to keep.
-    /// Oldest is deleted when this limit is exceeded.
+    /// Maximum number of manual/shutdown session snapshots to keep.
     /// Range: 3–20. Default: 10.
     pub max_sessions: usize,
 
     /// Auto-capture a snapshot when Windows shuts down or restarts.
-    /// Default: true.
     pub capture_on_shutdown: bool,
 
     /// Auto-capture when the system goes to sleep or hibernates.
-    /// Default: false — adds delay before sleep, not recommended.
     pub capture_on_sleep: bool,
 
     /// Launch Pause automatically when Windows starts.
-    /// Default: true.
     pub launch_at_startup: bool,
 
     /// Browser-specific CDP settings.
@@ -27,6 +64,34 @@ pub struct Config {
 
     /// Whether Pause has shown the first-launch privacy notice.
     pub privacy_notice_shown: bool,
+
+    /// Exe basenames or full paths to exclude from snapshot capture.
+    #[serde(default = "default_excluded_exes")]
+    pub excluded_exes: Vec<String>,
+
+    /// Redact sensitive tokens/secrets in captured CLI args and URLs before saving.
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
+
+    /// Periodic dirty-checked auto-checkpoint interval in minutes (0 = disabled).
+    #[serde(default = "default_checkpoint_mins")]
+    pub auto_checkpoint_mins: u16,
+
+    /// Register global capture hotkey in the tray daemon.
+    #[serde(default = "default_true")]
+    pub hotkey_enabled: bool,
+
+    /// Global capture hotkey combination (e.g., "Ctrl+Alt+Shift+P").
+    #[serde(default = "default_capture_hotkey")]
+    pub capture_hotkey: String,
+
+    /// How restore handles applications that are already running.
+    #[serde(default)]
+    pub conflict_policy: ConflictPolicy,
+
+    /// Closing the GUI window minimizes to tray (spawns/keeps tray daemon) instead of exiting.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
 }
 
 impl Default for Config {
@@ -38,6 +103,13 @@ impl Default for Config {
             launch_at_startup: true,
             browsers: BrowserConfig::default(),
             privacy_notice_shown: false,
+            excluded_exes: default_excluded_exes(),
+            redact_secrets: true,
+            auto_checkpoint_mins: default_checkpoint_mins(),
+            hotkey_enabled: true,
+            capture_hotkey: default_capture_hotkey(),
+            conflict_policy: ConflictPolicy::Ask,
+            minimize_to_tray_on_close: true,
         }
     }
 }
@@ -46,6 +118,16 @@ impl Config {
     /// Validate and clamp fields to their allowed ranges.
     pub fn sanitize(&mut self) {
         self.max_sessions = self.max_sessions.clamp(3, 20);
+        self.auto_checkpoint_mins = self.auto_checkpoint_mins.min(120);
+        if self.capture_hotkey.trim().is_empty() {
+            self.capture_hotkey = default_capture_hotkey();
+        }
+        self.excluded_exes = self
+            .excluded_exes
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         if self.browsers.chrome_port == Some(0) {
             self.browsers.chrome_port = None;
         }
@@ -55,6 +137,17 @@ impl Config {
         if self.browsers.edge_port == Some(0) {
             self.browsers.edge_port = None;
         }
+    }
+
+    pub fn is_exe_excluded(&self, exe_path: &str) -> bool {
+        let full_lower = exe_path.to_ascii_lowercase();
+        let base_lower = Path::new(&full_lower)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        self.excluded_exes
+            .iter()
+            .any(|ex| ex == &full_lower || ex == base_lower)
     }
 
     /// Path to config file: `%APPDATA%\Pause\config.toml`
@@ -179,7 +272,6 @@ pub fn sync_launch_at_startup(enabled: bool) -> anyhow::Result<()> {
             RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), 0, REG_SZ, Some(bytes))
         } else {
             let st = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
-            // ERROR_FILE_NOT_FOUND (2) is fine when already absent.
             if st.0 == 2 {
                 windows::Win32::Foundation::ERROR_SUCCESS
             } else {
@@ -203,6 +295,7 @@ mod tests {
     fn sanitize_clamps_max_sessions_and_zero_ports() {
         let mut cfg = Config {
             max_sessions: 1,
+            auto_checkpoint_mins: 999,
             browsers: BrowserConfig {
                 chrome_port: Some(0),
                 brave_port: Some(9222),
@@ -212,6 +305,7 @@ mod tests {
         };
         cfg.sanitize();
         assert_eq!(cfg.max_sessions, 3);
+        assert_eq!(cfg.auto_checkpoint_mins, 120);
         assert_eq!(cfg.browsers.chrome_port, None);
         assert_eq!(cfg.browsers.brave_port, Some(9222));
         assert_eq!(cfg.browsers.edge_port, None);
@@ -231,6 +325,7 @@ mod tests {
         let (cfg, warn) = Config::load_from_path(&path);
         assert!(warn.is_some());
         assert_eq!(cfg.max_sessions, 10);
+        assert!(cfg.redact_secrets);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -243,6 +338,8 @@ mod tests {
 
         let mut cfg = Config {
             max_sessions: 15,
+            redact_secrets: false,
+            conflict_policy: ConflictPolicy::SkipRunning,
             ..Default::default()
         };
         cfg.browsers.chrome_port = Some(9222);
@@ -251,6 +348,8 @@ mod tests {
         let (loaded, warn) = Config::load_from_path(&path);
         assert!(warn.is_none());
         assert_eq!(loaded.max_sessions, 15);
+        assert!(!loaded.redact_secrets);
+        assert_eq!(loaded.conflict_policy, ConflictPolicy::SkipRunning);
         assert_eq!(loaded.browsers.chrome_port, Some(9222));
 
         let _ = std::fs::remove_dir_all(&dir);

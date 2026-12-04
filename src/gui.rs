@@ -1,20 +1,22 @@
 // gui.rs — Pause Minimal Modern Desktop GUI
 // Built with eframe / egui for ultra-low footprint, 100% offline desktop management.
 
-use crate::config::{sessions_dir, sync_launch_at_startup, Config};
+use crate::config::{sessions_dir, sync_launch_at_startup, Config, ConflictPolicy};
+use crate::crash::{self, RuntimeSentinel};
 use crate::failsafe;
 use crate::icons::{paint_icon, paint_icon_in_rect, IconKind};
 use crate::model::{
-    AppKind, BrowserFlavor, RestoreStatus, SessionSnapshot, SnapshotTrigger, VirtualDesktop,
-    WindowEntry,
+    AppKind, BrowserFlavor, RestoreStatus, SessionSnapshot, SnapshotTrigger, TabCaptureSource,
+    VirtualDesktop, WindowEntry,
 };
-use crate::restore::RestoreReport;
+use crate::restore::{self, RestoreOptions, RestoreReport, RunningConflict};
 use crate::store::{self, SessionMeta};
+use crate::triggers::{parse_hotkey, TriggerHandle};
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, ScrollArea, Sense,
     Stroke, StrokeKind, Vec2,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -63,15 +65,27 @@ pub struct PauseApp {
     is_restoring: bool,
     inspect_request_seq: u64,
 
-    // Failsafe recovery
+    // Failsafe & crash recovery
     incomplete_restores: Vec<PathBuf>,
+    unclean_sentinel: Option<RuntimeSentinel>,
+    crash_logs: Vec<PathBuf>,
 
-    // Shared config + editable port inputs
+    // Selective restore + rename/pin + conflict modal
+    selected_windows: HashSet<usize>,
+    selected_tabs: HashMap<usize, HashSet<usize>>,
+    expanded_tab_lists: HashSet<usize>,
+    rename_input: String,
+    conflict_prompt: Option<ConflictPrompt>,
+
+    // Shared config + editable inputs
     shared_config: Arc<Mutex<Config>>,
     config: Config,
     chrome_port_input: String,
     brave_port_input: String,
     edge_port_input: String,
+    hotkey_input: String,
+    excluded_exes_input: String,
+    trigger_handle: Option<TriggerHandle>,
 
     // Background communication
     egui_ctx: egui::Context,
@@ -80,14 +94,24 @@ pub struct PauseApp {
     event_rx: Receiver<GuiEvent>,
 }
 
+struct ConflictPrompt {
+    session_path: PathBuf,
+    options: RestoreOptions,
+    conflicts: Vec<RunningConflict>,
+}
+
 impl PauseApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         tokio_handle: tokio::runtime::Handle,
         shared_config: Arc<Mutex<Config>>,
         config_warning: Option<String>,
         incomplete_restores: Vec<PathBuf>,
+        unclean_sentinel: Option<RuntimeSentinel>,
+        crash_logs: Vec<PathBuf>,
         initial_tab: Tab,
+        trigger_handle: Option<TriggerHandle>,
     ) -> Self {
         let (tx, rx) = channel();
         let sessions = store::list_sessions();
@@ -124,10 +148,12 @@ impl PauseApp {
             .edge_port
             .map(|p| p.to_string())
             .unwrap_or_default();
+        let hotkey_input = config.capture_hotkey.clone();
+        let excluded_exes_input = config.excluded_exes.join(", ");
 
         let initial_status = config_warning.map(|w| (StatusKind::Warning, w, Instant::now()));
 
-        Self {
+        let mut app = Self {
             active_tab: initial_tab,
             sessions,
             selected_session_path,
@@ -140,15 +166,45 @@ impl PauseApp {
             is_restoring: false,
             inspect_request_seq: 0,
             incomplete_restores,
+            unclean_sentinel,
+            crash_logs,
+            selected_windows: HashSet::new(),
+            selected_tabs: HashMap::new(),
+            expanded_tab_lists: HashSet::new(),
+            rename_input: String::new(),
+            conflict_prompt: None,
             shared_config,
             config,
             chrome_port_input,
             brave_port_input,
             edge_port_input,
+            hotkey_input,
+            excluded_exes_input,
+            trigger_handle,
             egui_ctx: cc.egui_ctx.clone(),
             tokio_handle,
             event_tx: tx,
             event_rx: rx,
+        };
+        app.sync_selection_from_loaded();
+        app
+    }
+
+    fn sync_selection_from_loaded(&mut self) {
+        self.selected_windows.clear();
+        self.selected_tabs.clear();
+        self.expanded_tab_lists.clear();
+        if let Some(snap) = &self.selected_session {
+            self.rename_input = snap.name.clone().unwrap_or_default();
+            for (idx, w) in snap.windows.iter().enumerate() {
+                self.selected_windows.insert(idx);
+                if let Some(tabs) = &w.browser_tabs {
+                    self.selected_tabs
+                        .insert(idx, (0..tabs.len()).collect::<HashSet<_>>());
+                }
+            }
+        } else {
+            self.rename_input.clear();
         }
     }
 
@@ -227,6 +283,10 @@ impl PauseApp {
             let mut guard = self.shared_config.lock().unwrap_or_else(|e| e.into_inner());
             *guard = self.config.clone();
         }
+        if let Some(ref th) = self.trigger_handle {
+            th.reload_hotkey();
+        }
+        crate::send_ipc_command("RELOAD_CONFIG");
         self.set_status(StatusKind::Success, status_msg);
     }
 
@@ -242,12 +302,11 @@ impl PauseApp {
         let ctx = self.egui_ctx.clone();
 
         self.tokio_handle.spawn(async move {
-            let snap =
-                crate::snapshot::capture_all_with_config(SnapshotTrigger::Manual, &cfg.browsers)
-                    .await;
+            let snap = crate::snapshot::capture_all_with_config(SnapshotTrigger::Manual, &cfg).await;
             match store::save_snapshot(&snap, &cfg) {
                 Ok(path) => {
                     let _ = tx.send(GuiEvent::SnapshotCompleted(Ok((snap, path))));
+                    crate::send_ipc_command("REFRESH_MENU");
                 }
                 Err(e) => {
                     let _ = tx.send(GuiEvent::SnapshotCompleted(Err(e.to_string())));
@@ -258,6 +317,40 @@ impl PauseApp {
     }
 
     fn trigger_restore(&mut self, path: PathBuf) {
+        let options = if self.selected_session_path.as_ref() == Some(&path) {
+            RestoreOptions {
+                selected_windows: Some(self.selected_windows.clone()),
+                selected_tabs: self.selected_tabs.clone(),
+                conflict_policy: self.config.conflict_policy,
+            }
+        } else {
+            RestoreOptions {
+                conflict_policy: self.config.conflict_policy,
+                ..Default::default()
+            }
+        };
+
+        if options.conflict_policy == ConflictPolicy::Ask {
+            if let Ok((snap, _)) = store::load_session(&path) {
+                let conflicts = restore::detect_running_conflicts(
+                    &snap,
+                    options.selected_windows.as_ref(),
+                );
+                if !conflicts.is_empty() {
+                    self.conflict_prompt = Some(ConflictPrompt {
+                        session_path: path,
+                        options,
+                        conflicts,
+                    });
+                    return;
+                }
+            }
+        }
+
+        self.execute_restore(path, options);
+    }
+
+    fn execute_restore(&mut self, path: PathBuf, options: RestoreOptions) {
         if self.is_restoring {
             return;
         }
@@ -270,7 +363,12 @@ impl PauseApp {
         self.tokio_handle.spawn(async move {
             match store::load_session(&path) {
                 Ok((mut snap, session_path)) => {
-                    let report = crate::restore::restore_session(&mut snap, &session_path).await;
+                    let report = restore::restore_session_with_options(
+                        &mut snap,
+                        &session_path,
+                        options,
+                    )
+                    .await;
                     let _ = tx.send(GuiEvent::RestoreCompleted(Ok((report, session_path))));
                 }
                 Err(e) => {
@@ -314,17 +412,23 @@ impl PauseApp {
 
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
-        let browser_cfg = self.config.browsers.clone();
+        let cfg = self.config.clone();
 
         self.tokio_handle.spawn(async move {
             let desktops =
                 crate::snapshot::desktops::enumerate_virtual_desktops().unwrap_or_default();
             let res = match crate::snapshot::windows::enumerate_windows() {
                 Ok(mut windows) => {
+                    windows.retain(|w| !cfg.is_exe_excluded(&w.exe_path));
                     for w in &mut windows {
                         crate::snapshot::apps::classify_and_enrich(w);
                     }
-                    crate::snapshot::browsers::attach_tabs(&mut windows, &browser_cfg).await;
+                    crate::snapshot::browsers::attach_tabs(
+                        &mut windows,
+                        &cfg.browsers,
+                        cfg.redact_secrets,
+                    )
+                    .await;
                     Ok((windows, desktops))
                 }
                 Err(e) => Err(e.to_string()),
@@ -352,6 +456,7 @@ impl PauseApp {
                             self.refresh_sessions();
                             self.selected_session_path = Some(path);
                             self.selected_session = Some(snap);
+                            self.sync_selection_from_loaded();
                         }
                         Err(e) => {
                             self.set_status(StatusKind::Error, format!("Snapshot failed: {e}"));
@@ -366,23 +471,30 @@ impl PauseApp {
                             if self.selected_session_path.as_ref() == Some(&restored_path) {
                                 if let Ok((reloaded, _)) = store::load_session(&restored_path) {
                                     self.selected_session = Some(reloaded);
+                                    self.sync_selection_from_loaded();
                                 }
                             }
                             if report.failed.is_empty() {
-                                self.set_status(
-                                    StatusKind::Success,
+                                let msg = if report.skipped > 0 {
+                                    format!(
+                                        "Restored {} windows ({} skipped already-running).",
+                                        report.succeeded, report.skipped
+                                    )
+                                } else {
                                     format!(
                                         "Restored all {} application windows successfully!",
                                         report.total
-                                    ),
-                                );
+                                    )
+                                };
+                                self.set_status(StatusKind::Success, msg);
                             } else {
                                 self.set_status(
                                     StatusKind::Warning,
                                     format!(
-                                        "Restored {}/{} items. Unverified: {}",
+                                        "Restored {}/{} items ({} skipped). Unverified: {}",
                                         report.succeeded,
                                         report.total,
+                                        report.skipped,
                                         report.failed.join(", ")
                                     ),
                                 );
@@ -419,6 +531,7 @@ impl PauseApp {
                             Ok((snap, path)) => {
                                 self.selected_session = Some(snap);
                                 self.selected_session_path = Some(path);
+                                self.sync_selection_from_loaded();
                             }
                             Err(e) => {
                                 self.set_status(
@@ -618,6 +731,8 @@ impl eframe::App for PauseApp {
                     Tab::Privacy => self.render_privacy_tab(ui),
                 }
             });
+
+        self.render_conflict_modal(ui);
     }
 }
 
@@ -654,6 +769,89 @@ impl PauseApp {
                             if ui.button("Got it").clicked() {
                                 self.config.privacy_notice_shown = true;
                                 self.persist_config("Privacy notice acknowledged");
+                            }
+                        },
+                    );
+                });
+            ui.add_space(10.0);
+        }
+
+        if let Some(ref sentinel) = self.unclean_sentinel {
+            let started = sentinel.started_at.format("%d %b %H:%M").to_string();
+            Frame::new()
+                .fill(Color32::from_rgb(44, 24, 26))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            paint_icon(
+                                ui,
+                                IconKind::Error,
+                                14.0,
+                                Color32::from_rgb(239, 68, 68),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Unexpected shutdown or crash detected (session started {started}). Recover from your latest checkpoint?"
+                                ))
+                                .size(12.0)
+                                .color(Color32::from_rgb(254, 202, 202)),
+                            );
+                        },
+                        |ui| {
+                            if ui.button("Dismiss").clicked() {
+                                self.unclean_sentinel = None;
+                            }
+                            if let Some(ckpt) = store::load_latest_checkpoint_meta() {
+                                if ui
+                                    .add_enabled(!self.is_restoring, egui::Button::new("Recover Checkpoint"))
+                                    .clicked()
+                                {
+                                    self.unclean_sentinel = None;
+                                    self.trigger_restore(ckpt.path);
+                                }
+                            }
+                        },
+                    );
+                });
+            ui.add_space(10.0);
+        }
+
+        if let Some(crash_path) = self.crash_logs.first().cloned() {
+            let fname = crash_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("crash.log")
+                .to_string();
+            Frame::new()
+                .fill(Color32::from_rgb(42, 28, 18))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            paint_icon(ui, IconKind::Warning, 14.0, Color32::from_rgb(245, 158, 11));
+                            ui.label(
+                                RichText::new(format!(
+                                    "Local panic diagnostic log saved from previous run: {fname}"
+                                ))
+                                .size(12.0)
+                                .color(Color32::from_rgb(254, 240, 138)),
+                            );
+                        },
+                        |ui| {
+                            if ui.button("Acknowledge").clicked() {
+                                let _ = crash::acknowledge_crash_log(&crash_path);
+                                self.crash_logs.retain(|p| p != &crash_path);
+                            }
+                            if ui.button("Open Logs").clicked() {
+                                let dir = crate::config::data_dir().join("logs");
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
                             }
                         },
                     );
@@ -928,11 +1126,33 @@ impl PauseApp {
                                         egui::Sides::new().shrink_left().show(
                                             ui,
                                             |ui| {
-                                                ui.label(
-                                                    RichText::new(&meta.timestamp_display)
-                                                        .size(13.5)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
+                                                let title_text = if let Some(name) = &meta.name {
+                                                    format!("{name} · {}", meta.timestamp_display)
+                                                } else {
+                                                    meta.timestamp_display.clone()
+                                                };
+                                                if meta.pinned {
+                                                    Frame::new()
+                                                        .fill(Color32::from_rgb(50, 42, 16))
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .inner_margin(Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new("PIN")
+                                                                    .size(9.5)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(250, 204, 21)),
+                                                            );
+                                                        });
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(title_text)
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .truncate(),
                                                 );
                                             },
                                             |ui| {
@@ -1053,7 +1273,8 @@ impl PauseApp {
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     let mut restore_session_path = None;
-                    if let Some(snap) = &self.selected_session {
+                    let mut metadata_update: Option<(PathBuf, Option<String>, bool)> = None;
+                    if let Some(snap) = self.selected_session.clone() {
                         egui::Sides::new().shrink_left().show(
                             ui,
                             |ui| {
@@ -1061,10 +1282,11 @@ impl PauseApp {
                                     ui.heading(RichText::new("Session Details").size(16.0).strong());
                                     ui.label(
                                         RichText::new(format!(
-                                            "Captured: {} · Trigger: {} · Schema v{}",
+                                            "Captured: {} · Trigger: {} · Schema v{} · Monitors: {}",
                                             snap.captured_at.format("%Y-%m-%d %H:%M:%S"),
                                             snap.trigger.label(),
-                                            snap.schema_version
+                                            snap.schema_version,
+                                            snap.monitors.len().max(1)
                                         ))
                                         .size(11.5)
                                         .color(Color32::from_rgb(140, 150, 165)),
@@ -1073,17 +1295,21 @@ impl PauseApp {
                             },
                             |ui| {
                                 if let Some(path) = &self.selected_session_path {
+                                    let sel_count = self.selected_windows.len();
+                                    let btn_label = if self.is_restoring {
+                                        "Restoring...".to_string()
+                                    } else if sel_count < snap.windows.len() {
+                                        format!("Restore Selected ({sel_count})")
+                                    } else {
+                                        "Restore This Session".to_string()
+                                    };
                                     if icon_button(
                                         ui,
-                                        !self.is_restoring,
+                                        !self.is_restoring && sel_count > 0,
                                         IconButtonStyle {
                                             icon: Some(IconKind::Play),
                                             icon_size: 13.0,
-                                            text: if self.is_restoring {
-                                                "Restoring..."
-                                            } else {
-                                                "Restore This Session"
-                                            },
+                                            text: &btn_label,
                                             text_size: 13.0,
                                             strong: true,
                                             text_color: Color32::from_rgb(10, 20, 20),
@@ -1102,13 +1328,44 @@ impl PauseApp {
                             },
                         );
 
-                        ui.add_space(10.0);
+                        if let Some(path) = self.selected_session_path.clone() {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Name:").size(11.5).color(Color32::from_rgb(140, 150, 165)));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.rename_input)
+                                        .desired_width(160.0)
+                                        .hint_text("Optional workspace name"),
+                                );
+                                if ui.button("Save Name").clicked() {
+                                    let clean = self.rename_input.trim().to_string();
+                                    let opt = if clean.is_empty() { None } else { Some(clean) };
+                                    metadata_update = Some((path.clone(), opt, snap.pinned));
+                                }
+                                let pin_lbl = if snap.pinned { "★ Pinned (Unpin)" } else { "☆ Pin Snapshot" };
+                                if ui.button(pin_lbl).clicked() {
+                                    let clean = self.rename_input.trim().to_string();
+                                    let opt = if clean.is_empty() { None } else { Some(clean) };
+                                    metadata_update = Some((path, opt, !snap.pinned));
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("None").clicked() {
+                                        self.selected_windows.clear();
+                                    }
+                                    if ui.small_button("All").clicked() {
+                                        self.selected_windows = (0..snap.windows.len()).collect();
+                                    }
+                                });
+                            });
+                        }
+
+                        ui.add_space(8.0);
 
                         ScrollArea::vertical()
                             .id_salt("snapshot_inspect_scroll")
                             .auto_shrink([false; 2])
                             .show(ui, |ui| {
-                                self.render_snapshot_inspector(ui, snap);
+                                self.render_snapshot_inspector(ui, &snap);
                             });
                     } else {
                         ui.vertical_centered(|ui| {
@@ -1134,6 +1391,26 @@ impl PauseApp {
                         });
                     }
 
+                    if let Some((path, new_name, new_pinned)) = metadata_update {
+                        match store::set_snapshot_metadata(&path, new_name.clone(), new_pinned) {
+                            Ok(()) => {
+                                if let Some(s) = &mut self.selected_session {
+                                    s.name = new_name;
+                                    s.pinned = new_pinned;
+                                }
+                                self.refresh_sessions();
+                                crate::send_ipc_command("REFRESH_MENU");
+                                self.set_status(StatusKind::Success, "Snapshot metadata updated");
+                            }
+                            Err(e) => {
+                                self.set_status(
+                                    StatusKind::Error,
+                                    format!("Failed to update snapshot metadata: {e}"),
+                                );
+                            }
+                        }
+                    }
+
                     if let Some(path) = restore_session_path {
                         self.trigger_restore(path);
                     }
@@ -1142,9 +1419,13 @@ impl PauseApp {
         });
     }
 
-    fn render_snapshot_inspector(&self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
+    fn render_snapshot_inspector(&mut self, ui: &mut egui::Ui, snap: &SessionSnapshot) {
         ui.horizontal(|ui| {
-            self.metric_chip(ui, "Windows", &snap.windows.len().to_string());
+            self.metric_chip(
+                ui,
+                "Selected",
+                &format!("{}/{}", self.selected_windows.len(), snap.windows.len()),
+            );
             self.metric_chip(
                 ui,
                 "Virtual Desktops",
@@ -1161,13 +1442,12 @@ impl PauseApp {
 
         ui.add_space(12.0);
 
-        // BTreeMap ensures deterministic iteration order across frames (prevents UI flicker).
-        let mut by_desktop: BTreeMap<String, Vec<&WindowEntry>> = BTreeMap::new();
-        for w in &snap.windows {
+        let mut by_desktop: BTreeMap<String, Vec<(usize, &WindowEntry)>> = BTreeMap::new();
+        for (idx, w) in snap.windows.iter().enumerate() {
             by_desktop
                 .entry(w.desktop_id.clone())
                 .or_default()
-                .push(w);
+                .push((idx, w));
         }
 
         for (idx, vd) in snap.virtual_desktops.iter().enumerate() {
@@ -1200,8 +1480,8 @@ impl PauseApp {
 
                     ui.add_space(6.0);
 
-                    for w in windows {
-                        self.render_window_row(ui, w);
+                    for (w_idx, w) in windows {
+                        self.render_selectable_window_row(ui, w_idx, w);
                     }
                 });
 
@@ -1238,8 +1518,8 @@ impl PauseApp {
                         );
                     });
                     ui.add_space(4.0);
-                    for w in windows {
-                        self.render_window_row(ui, w);
+                    for (w_idx, w) in windows {
+                        self.render_selectable_window_row(ui, w_idx, w);
                     }
                 });
             ui.add_space(8.0);
@@ -1267,6 +1547,197 @@ impl PauseApp {
                     );
                 });
             });
+    }
+
+    fn render_selectable_window_row(&mut self, ui: &mut egui::Ui, idx: usize, w: &WindowEntry) {
+        let mut checked = self.selected_windows.contains(&idx);
+        let (app_label, badge_bg, badge_fg) = app_badge_style(w);
+
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                if ui.checkbox(&mut checked, "").changed() {
+                    if checked {
+                        self.selected_windows.insert(idx);
+                    } else {
+                        self.selected_windows.remove(&idx);
+                    }
+                }
+                Frame::new()
+                    .fill(badge_bg)
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(app_label).size(10.5).strong().color(badge_fg));
+                    });
+
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&w.title)
+                            .size(12.5)
+                            .color(Color32::from_rgb(225, 230, 238)),
+                    )
+                    .truncate(),
+                );
+            },
+            |ui| {
+                ui.label(
+                    RichText::new(format!("{:?}", w.placement))
+                        .size(10.5)
+                        .color(Color32::from_rgb(115, 125, 140)),
+                );
+            },
+        );
+
+        if let Some(file) = &w.open_file {
+            ui.horizontal(|ui| {
+                ui.add_space(36.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Open File: {file}"))
+                            .size(11.0)
+                            .color(Color32::from_rgb(140, 185, 165)),
+                    )
+                    .truncate(),
+                );
+            });
+        }
+
+        if let Some(tabs) = &w.browser_tabs {
+            let src_label = match w.tab_capture_source {
+                TabCaptureSource::Cdp => "via CDP",
+                TabCaptureSource::LocalSessionFile => "via local session file",
+                TabCaptureSource::None => "captured",
+            };
+            let is_expanded = self.expanded_tab_lists.contains(&idx);
+            let sel_tab_count = self
+                .selected_tabs
+                .get(&idx)
+                .map(|s| s.len())
+                .unwrap_or(tabs.len());
+
+            ui.horizontal(|ui| {
+                ui.add_space(36.0);
+                let toggle_lbl = if is_expanded {
+                    format!("▾ {sel_tab_count}/{} tabs ({src_label})", tabs.len())
+                } else {
+                    format!("▸ {sel_tab_count}/{} tabs ({src_label})", tabs.len())
+                };
+                if ui.small_button(toggle_lbl).clicked() {
+                    if is_expanded {
+                        self.expanded_tab_lists.remove(&idx);
+                    } else {
+                        self.expanded_tab_lists.insert(idx);
+                    }
+                }
+            });
+
+            if is_expanded {
+                let tab_set = self
+                    .selected_tabs
+                    .entry(idx)
+                    .or_insert_with(|| (0..tabs.len()).collect());
+                for (t_idx, tab) in tabs.iter().enumerate() {
+                    let mut t_checked = tab_set.contains(&t_idx);
+                    ui.horizontal(|ui| {
+                        ui.add_space(50.0);
+                        if ui.checkbox(&mut t_checked, "").changed() {
+                            if t_checked {
+                                tab_set.insert(t_idx);
+                            } else {
+                                tab_set.remove(&t_idx);
+                            }
+                        }
+                        let disp = if tab.title.is_empty() {
+                            &tab.url
+                        } else {
+                            &tab.title
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(disp)
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(155, 180, 215)),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
+            }
+        }
+
+        ui.add_space(3.0);
+    }
+
+    fn render_conflict_modal(&mut self, ui: &mut egui::Ui) {
+        let Some(prompt) = self.conflict_prompt.as_ref() else {
+            return;
+        };
+        let conflict_titles: Vec<String> = prompt
+            .conflicts
+            .iter()
+            .map(|c| c.title.clone())
+            .collect();
+        let path = prompt.session_path.clone();
+        let base_opts = prompt.options.clone();
+
+        let mut chosen_policy: Option<ConflictPolicy> = None;
+        let mut cancelled = false;
+
+        egui::Window::new("Already-Running Applications")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                ui.set_min_width(420.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} app(s) from this snapshot are already open:",
+                        conflict_titles.len()
+                    ))
+                    .size(13.0)
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                for t in conflict_titles.iter().take(8) {
+                    ui.label(
+                        RichText::new(format!("• {t}"))
+                            .size(12.0)
+                            .color(Color32::from_rgb(200, 210, 225)),
+                    );
+                }
+                if conflict_titles.len() > 8 {
+                    ui.label(
+                        RichText::new(format!("...and {} more", conflict_titles.len() - 8))
+                            .size(11.5)
+                            .color(Color32::from_rgb(140, 150, 165)),
+                    );
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Skip Running (Recommended)").clicked() {
+                        chosen_policy = Some(ConflictPolicy::SkipRunning);
+                    }
+                    if ui.button("Focus Existing").clicked() {
+                        chosen_policy = Some(ConflictPolicy::FocusExisting);
+                    }
+                    if ui.button("Launch Duplicates").clicked() {
+                        chosen_policy = Some(ConflictPolicy::LaunchDuplicate);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if cancelled {
+            self.conflict_prompt = None;
+        } else if let Some(policy) = chosen_policy {
+            self.conflict_prompt = None;
+            let mut opts = base_opts;
+            opts.conflict_policy = policy;
+            self.execute_restore(path, opts);
+        }
     }
 
     fn render_window_row(&self, ui: &mut egui::Ui, w: &WindowEntry) {
@@ -1589,6 +2060,121 @@ impl PauseApp {
                         ui.separator();
                         ui.add_space(16.0);
 
+                        ui.label(RichText::new("Conflict Resolution, Tray, Hotkey & Checkpoints").size(15.0).strong());
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label("When restoring apps already running:");
+                            egui::ComboBox::from_id_salt("conflict_policy_combo")
+                                .selected_text(self.config.conflict_policy.label())
+                                .show_ui(ui, |ui| {
+                                    for p in [
+                                        ConflictPolicy::Ask,
+                                        ConflictPolicy::SkipRunning,
+                                        ConflictPolicy::FocusExisting,
+                                        ConflictPolicy::LaunchDuplicate,
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.conflict_policy,
+                                                p,
+                                                p.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            should_save = true;
+                                        }
+                                    }
+                                });
+                        });
+
+                        ui.add_space(8.0);
+                        if ui
+                            .checkbox(
+                                &mut self.config.minimize_to_tray_on_close,
+                                "Keep Pause running in the system tray when closing the Dashboard",
+                            )
+                            .changed()
+                        {
+                            should_save = true;
+                        }
+
+                        ui.add_space(8.0);
+                        let ckpt_resp = ui.add(
+                            egui::Slider::new(&mut self.config.auto_checkpoint_mins, 0..=60)
+                                .text("Auto-checkpoint interval (mins, 0 = off)"),
+                        );
+                        if ckpt_resp.drag_stopped()
+                            || ckpt_resp.lost_focus()
+                            || (ckpt_resp.changed() && !ckpt_resp.dragged())
+                        {
+                            should_save = true;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut self.config.hotkey_enabled, "Global capture hotkey:")
+                                .changed()
+                            {
+                                should_save = true;
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.hotkey_input)
+                                    .desired_width(140.0)
+                                    .hint_text("Ctrl+Alt+Shift+P"),
+                            );
+                            if ui.button("Apply Hotkey").clicked() {
+                                if parse_hotkey(&self.hotkey_input).is_some() {
+                                    self.config.capture_hotkey = self.hotkey_input.trim().to_string();
+                                    should_save = true;
+                                } else {
+                                    self.set_status(
+                                        StatusKind::Error,
+                                        "Invalid hotkey format (example: Ctrl+Alt+Shift+P or Ctrl+F9)",
+                                    );
+                                }
+                            }
+                        });
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(16.0);
+
+                        ui.label(RichText::new("Privacy Redaction & App Exclusions").size(15.0).strong());
+                        ui.add_space(6.0);
+                        if ui
+                            .checkbox(
+                                &mut self.config.redact_secrets,
+                                "Redact sensitive tokens/passwords in captured URLs and CLI arguments",
+                            )
+                            .changed()
+                        {
+                            should_save = true;
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Excluded apps (comma-separated):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.excluded_exes_input)
+                                    .desired_width(320.0)
+                                    .hint_text("discord.exe, spotify.exe"),
+                            );
+                            if ui.button("Apply Exclusions").clicked() {
+                                self.config.excluded_exes = self
+                                    .excluded_exes_input
+                                    .split(',')
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                should_save = true;
+                            }
+                        });
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(16.0);
+
                         ui.label(
                             RichText::new("Browser CDP Fixed Ports (Optional)")
                                 .size(15.0)
@@ -1897,6 +2483,7 @@ fn render_trigger_badge(ui: &mut egui::Ui, trigger_name: &str) {
         "Shutdown" => (Color32::from_rgb(42, 30, 18), Color32::from_rgb(245, 175, 65)),
         "Sleep" => (Color32::from_rgb(24, 30, 48), Color32::from_rgb(125, 165, 245)),
         "Hibernate" => (Color32::from_rgb(20, 36, 46), Color32::from_rgb(100, 210, 235)),
+        "Auto Checkpoint" => (Color32::from_rgb(34, 28, 46), Color32::from_rgb(180, 150, 245)),
         _ => (Color32::from_rgb(22, 38, 38), Color32::from_rgb(45, 212, 191)),
     };
     Frame::new()
@@ -1920,6 +2507,7 @@ fn app_badge_style(w: &WindowEntry) -> (&'static str, Color32, Color32) {
             BrowserFlavor::Chrome => ("Chrome", Color32::from_rgb(26, 38, 56), Color32::from_rgb(120, 180, 250)),
             BrowserFlavor::Brave => ("Brave", Color32::from_rgb(52, 28, 22), Color32::from_rgb(251, 146, 80)),
             BrowserFlavor::Edge => ("Edge", Color32::from_rgb(20, 42, 48), Color32::from_rgb(80, 205, 225)),
+            BrowserFlavor::Firefox => ("Firefox", Color32::from_rgb(54, 30, 20), Color32::from_rgb(255, 150, 75)),
             BrowserFlavor::Other => ("Browser", Color32::from_rgb(28, 36, 48), Color32::from_rgb(160, 185, 220)),
         },
         AppKind::VSCode => ("VSCode", Color32::from_rgb(22, 38, 58), Color32::from_rgb(96, 175, 250)),
@@ -1947,12 +2535,16 @@ fn parse_opt_port(s: &str) -> Result<Option<u16>, ()> {
 }
 
 /// Launch the Pause GUI application
+#[allow(clippy::too_many_arguments)]
 pub fn run_gui(
     tokio_handle: tokio::runtime::Handle,
     shared_config: Arc<Mutex<Config>>,
     config_warning: Option<String>,
     incomplete_restores: Vec<PathBuf>,
+    unclean_sentinel: Option<RuntimeSentinel>,
+    crash_logs: Vec<PathBuf>,
     initial_tab: Tab,
+    trigger_handle: Option<TriggerHandle>,
 ) -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1972,7 +2564,10 @@ pub fn run_gui(
                 shared_config,
                 config_warning,
                 incomplete_restores,
+                unclean_sentinel,
+                crash_logs,
                 initial_tab,
+                trigger_handle,
             )))
         }),
     )

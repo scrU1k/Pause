@@ -210,6 +210,8 @@ unsafe extern "system" fn enum_windows_callback(
         placement: window_placement,
         app_kind: AppKind::Generic,
         browser_tabs: None,
+        browser_window_id: None,
+        tab_capture_source: crate::model::TabCaptureSource::None,
         open_file: None,
     });
 

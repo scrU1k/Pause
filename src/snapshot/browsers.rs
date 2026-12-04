@@ -1,15 +1,21 @@
-// snapshot/browsers.rs — capture browser tabs via Chrome DevTools Protocol (CDP)
+// snapshot/browsers.rs — capture browser tabs via CDP (grouped per window)
+// with read-only local session-file fallback and secret redaction.
 //
 // PRIVACY: ALL network calls in this file go strictly to 127.0.0.1 / [::1] only.
-// No external DNS, no TLS to outside hosts.
 
 use crate::config::BrowserConfig;
-use crate::model::{AppKind, BrowserFlavor, BrowserTab, WindowEntry};
-use std::collections::HashSet;
+use crate::model::{
+    AppKind, BrowserFlavor, BrowserTab, TabCaptureSource, WindowEntry, WindowRect,
+};
+use crate::snapshot::session_files;
+use futures_util::{SinkExt, StreamExt};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB safety cap
@@ -32,7 +38,7 @@ fn devtools_active_port_paths(flavor: &BrowserFlavor) -> Vec<PathBuf> {
         BrowserFlavor::Edge => vec![
             PathBuf::from(&local).join("Microsoft/Edge/User Data/DevToolsActivePort"),
         ],
-        BrowserFlavor::Other => vec![],
+        BrowserFlavor::Firefox | BrowserFlavor::Other => vec![],
     }
 }
 
@@ -41,7 +47,7 @@ fn configured_port(flavor: &BrowserFlavor, cfg: &BrowserConfig) -> Option<u16> {
         BrowserFlavor::Chrome => cfg.chrome_port,
         BrowserFlavor::Brave => cfg.brave_port,
         BrowserFlavor::Edge => cfg.edge_port,
-        BrowserFlavor::Other => None,
+        BrowserFlavor::Firefox | BrowserFlavor::Other => None,
     }
 }
 
@@ -83,10 +89,24 @@ fn read_cdp_port(flavor: &BrowserFlavor) -> Option<u16> {
     None
 }
 
+fn read_devtools_ws_path(flavor: &BrowserFlavor, port: u16) -> Option<String> {
+    for path in devtools_active_port_paths(flavor) {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            let mut lines = content.lines();
+            let p = lines.next().and_then(|l| l.trim().parse::<u16>().ok());
+            let ws_path = lines.next().map(|l| l.trim().to_string());
+            if p == Some(port) {
+                if let Some(w) = ws_path.filter(|s| s.starts_with('/')) {
+                    return Some(format!("ws://127.0.0.1:{port}{w}"));
+                }
+            }
+        }
+    }
+    None
+}
+
 // ─── Strict localhost WebSocket URL validation ────────────────────────────────
 
-/// Verify that `ws_url` strictly targets loopback (`ws://127.0.0.1[:port]/...` or `ws://[::1][:port]/...`)
-/// and cannot be bypassed via `ws://127.0.0.1.evil.com` or `ws://127.0.0.1@evil.com`.
 pub fn is_valid_local_ws_url(ws_url: &str) -> bool {
     let Some(rest) = ws_url.strip_prefix("ws://") else {
         return false;
@@ -106,10 +126,8 @@ pub fn is_valid_local_ws_url(ws_url: &str) -> bool {
     }
 }
 
-// ─── HTTP GET to localhost /json ──────────────────────────────────────────────
+// ─── HTTP GET/PUT to localhost ────────────────────────────────────────────────
 
-/// Fetch and validate an HTTP/1.1 response from `127.0.0.1:<port>` with connect + read timeouts
-/// and a strict maximum body size cap.
 pub async fn local_http_request(
     port: u16,
     method: &str,
@@ -205,6 +223,22 @@ async fn fetch_tab_list(port: u16) -> anyhow::Result<Vec<CdpTarget>> {
     Ok(targets)
 }
 
+/// Fetch the browser-level CDP WebSocket URL from `/json/version` (or `DevToolsActivePort`).
+pub async fn get_browser_ws_url(flavor: &BrowserFlavor, port: u16) -> Option<String> {
+    if let Ok((status, body)) = local_http_request(port, "GET", "/json/version").await {
+        if (200..300).contains(&status) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(ws) = v["webSocketDebuggerUrl"].as_str() {
+                    if is_valid_local_ws_url(ws) {
+                        return Some(ws.to_string());
+                    }
+                }
+            }
+        }
+    }
+    read_devtools_ws_path(flavor, port).filter(|u| is_valid_local_ws_url(u))
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct CdpTarget {
     id: String,
@@ -214,6 +248,112 @@ struct CdpTarget {
     title: String,
     #[serde(rename = "webSocketDebuggerUrl")]
     ws_url: Option<String>,
+}
+
+// ─── Browser-level CDP window grouping ────────────────────────────────────────
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn cdp_call(
+    ws: &mut WsStream,
+    msg_id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let payload = serde_json::json!({
+        "id": msg_id,
+        "method": method,
+        "params": params,
+    });
+    if ws.send(Message::Text(payload.to_string())).await.is_err() {
+        return None;
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(frame))) = tokio::time::timeout(remaining, ws.next()).await else {
+            break;
+        };
+        match frame {
+            Message::Text(t) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                    if v.get("id").and_then(|id| id.as_u64()) == Some(msg_id) {
+                        return Some(v);
+                    }
+                }
+            }
+            Message::Ping(p) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn map_targets_to_cdp_windows(
+    browser_ws_url: &str,
+    target_ids: &[String],
+) -> (HashMap<String, i64>, HashMap<i64, WindowRect>) {
+    let mut target_to_win: HashMap<String, i64> = HashMap::new();
+    let mut win_bounds: HashMap<i64, WindowRect> = HashMap::new();
+
+    if !is_valid_local_ws_url(browser_ws_url) {
+        return (target_to_win, win_bounds);
+    }
+
+    let Ok(Ok((mut ws, _))) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        connect_async(browser_ws_url),
+    )
+    .await
+    else {
+        return (target_to_win, win_bounds);
+    };
+
+    for (id, tid) in (1u64..).zip(target_ids.iter()) {
+        if let Some(resp) = cdp_call(
+            &mut ws,
+            id,
+            "Browser.getWindowForTarget",
+            serde_json::json!({ "targetId": tid }),
+        )
+        .await
+        {
+            if let Some(wid) = resp["result"]["windowId"].as_i64() {
+                target_to_win.insert(tid.clone(), wid);
+                if let std::collections::hash_map::Entry::Vacant(e) = win_bounds.entry(wid) {
+                    let b = &resp["result"]["bounds"];
+                    if let (Some(l), Some(t), Some(w), Some(h)) = (
+                        b["left"].as_i64(),
+                        b["top"].as_i64(),
+                        b["width"].as_i64(),
+                        b["height"].as_i64(),
+                    ) {
+                        e.insert(WindowRect {
+                            left: l as i32,
+                            top: t as i32,
+                            right: (l + w) as i32,
+                            bottom: (t + h) as i32,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = ws.close(None).await;
+    (target_to_win, win_bounds)
+}
+
+fn rect_distance(a: &WindowRect, b: &WindowRect) -> i64 {
+    (a.left - b.left).abs() as i64
+        + (a.top - b.top).abs() as i64
+        + (a.width() - b.width()).abs() as i64
+        + (a.height() - b.height()).abs() as i64
 }
 
 // ─── WebSocket CDP call for YouTube timestamp ─────────────────────────────────
@@ -237,16 +377,11 @@ fn is_youtube_watch_url(raw_url: &str) -> bool {
             || path_and_q.starts_with("watch/"))
 }
 
-/// Get `video.currentTime` from a YouTube tab via CDP Runtime.evaluate.
 async fn get_youtube_timestamp(ws_url: &str) -> Option<f64> {
     if !is_valid_local_ws_url(ws_url) {
         warn!("Rejected non-loopback CDP WebSocket URL");
         return None;
     }
-
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::connect_async;
-    use tokio_tungstenite::tungstenite::Message;
 
     let (mut ws, _) = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -256,99 +391,139 @@ async fn get_youtube_timestamp(ws_url: &str) -> Option<f64> {
     .ok()?
     .ok()?;
 
-    let msg_id = 1u64;
-    let payload = serde_json::json!({
-        "id": msg_id,
-        "method": "Runtime.evaluate",
-        "params": {
+    let resp = cdp_call(
+        &mut ws,
+        1,
+        "Runtime.evaluate",
+        serde_json::json!({
             "expression": "document.querySelector('video') ? document.querySelector('video').currentTime : -1",
             "returnByValue": true
-        }
-    });
-
-    if ws.send(Message::Text(payload.to_string())).await.is_err() {
-        let _ = ws.close(None).await;
-        return None;
-    }
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    let mut result = None;
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let Ok(Some(Ok(frame))) = tokio::time::timeout(remaining, ws.next()).await else {
-            break;
-        };
-        match frame {
-            Message::Text(t) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                    if v.get("id").and_then(|id| id.as_u64()) == Some(msg_id) {
-                        if let Some(time) = v["result"]["result"]["value"].as_f64() {
-                            if time > 0.0 && time.is_finite() {
-                                result = Some(time);
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            Message::Ping(p) => {
-                let _ = ws.send(Message::Pong(p)).await;
-            }
-            Message::Close(_) => break,
-            _ => {}
-        }
-    }
+        }),
+    )
+    .await;
 
     let _ = ws.close(None).await;
-    result
+
+    let time = resp?["result"]["result"]["value"].as_f64()?;
+    if time > 0.0 && time.is_finite() {
+        Some(time)
+    } else {
+        None
+    }
+}
+
+// ─── Secret redaction ─────────────────────────────────────────────────────────
+
+const SENSITIVE_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "code",
+    "secret",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "sig",
+    "auth",
+    "session_id",
+];
+
+pub fn redact_url_secrets(raw_url: &str) -> String {
+    let (without_frag, frag) = match raw_url.split_once('#') {
+        Some((u, f)) => (u, Some(f)),
+        None => (raw_url, None),
+    };
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return raw_url.to_string();
+    };
+    let redacted_params: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _)) = pair.split_once('=') {
+                let kl = k.to_ascii_lowercase();
+                if SENSITIVE_KEYS.iter().any(|sk| kl == *sk || kl.ends_with(&format!("_{sk}"))) {
+                    return format!("{k}=[REDACTED]");
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    let mut out = format!("{base}?{}", redacted_params.join("&"));
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+pub fn redact_cmdline_arg(arg: &str) -> String {
+    if let Some((k, _)) = arg.split_once('=') {
+        let kl = k.trim_start_matches('-').to_ascii_lowercase().replace('-', "_");
+        if SENSITIVE_KEYS.iter().any(|sk| kl.contains(sk)) {
+            return format!("{k}=[REDACTED]");
+        }
+    }
+    arg.to_string()
 }
 
 // ─── Main entry point ─────────────────────────────────────────────────────────
 
-/// For Browser window entries, discover CDP ports, fetch tabs once per browser
-/// instance (preventing N× tab duplication), and populate `entry.browser_tabs`.
-pub async fn attach_tabs(windows: &mut [WindowEntry], browser_cfg: &BrowserConfig) {
-    let mut attached_ports: HashSet<(String, u16)> = HashSet::new();
+/// Capture browser tabs via CDP (grouped per browser window when available) and
+/// fall back to read-only local session files when CDP is unavailable.
+pub async fn attach_tabs(
+    windows: &mut [WindowEntry],
+    browser_cfg: &BrowserConfig,
+    redact_secrets: bool,
+) {
     let sem = Arc::new(Semaphore::new(4));
 
-    for entry in windows.iter_mut() {
-        let (port_opt, flavor) = match &entry.app_kind {
-            AppKind::Browser { cdp_port, flavor } => (*cdp_port, flavor.clone()),
-            _ => continue,
-        };
+    // Group WindowEntry indices by (flavor, discovered_port)
+    let mut cdp_groups: BTreeMap<(String, u16), (BrowserFlavor, Vec<usize>)> = BTreeMap::new();
+    let mut non_cdp_groups: BTreeMap<String, (BrowserFlavor, Vec<usize>)> = BTreeMap::new();
 
-        let port = match port_opt
+    for (idx, entry) in windows.iter().enumerate() {
+        let AppKind::Browser { cdp_port, flavor } = &entry.app_kind else {
+            continue;
+        };
+        let discovered = (*cdp_port)
             .or_else(|| extract_cdp_port_from_cmdline(&entry.cmdline_args))
-            .or_else(|| configured_port(&flavor, browser_cfg))
-            .or_else(|| read_cdp_port(&flavor))
-        {
-            Some(p) => p,
-            None => {
-                debug!("{:?} — no CDP port found", flavor);
-                continue;
-            }
+            .or_else(|| configured_port(flavor, browser_cfg))
+            .or_else(|| read_cdp_port(flavor));
+
+        if let Some(port) = discovered {
+            cdp_groups
+                .entry((format!("{flavor:?}"), port))
+                .or_insert_with(|| (flavor.clone(), Vec::new()))
+                .1
+                .push(idx);
+        } else {
+            non_cdp_groups
+                .entry(format!("{flavor:?}"))
+                .or_insert_with(|| (flavor.clone(), Vec::new()))
+                .1
+                .push(idx);
+        }
+    }
+
+    // 1. CDP groups (with per-window grouping)
+    for ((_, port), (flavor, indices)) in cdp_groups {
+        let Ok(targets) = fetch_tab_list(port).await else {
+            warn!("CDP /json failed on port {port} — falling back to local session file");
+            non_cdp_groups
+                .entry(format!("{flavor:?}"))
+                .or_insert_with(|| (flavor.clone(), Vec::new()))
+                .1
+                .extend(indices);
+            continue;
         };
 
-        // CDP `/json` returns all tabs across all windows of that browser instance.
-        // Attach tabs only to the first WindowEntry for each (flavor, port) pair.
-        let key = (format!("{flavor:?}"), port);
-        if !attached_ports.insert(key) {
-            if let AppKind::Browser { cdp_port, .. } = &mut entry.app_kind {
+        for &idx in &indices {
+            if let AppKind::Browser { cdp_port, .. } = &mut windows[idx].app_kind {
                 *cdp_port = Some(port);
             }
-            continue;
-        }
-
-        let targets = match fetch_tab_list(port).await {
-            Ok(t) => t,
-            Err(e) => {
-                warn!("CDP /json failed on port {port}: {e}");
-                continue;
-            }
-        };
-
-        if let AppKind::Browser { cdp_port, .. } = &mut entry.app_kind {
-            *cdp_port = Some(port);
         }
 
         let page_targets: Vec<CdpTarget> = targets
@@ -362,9 +537,18 @@ pub async fn attach_tabs(windows: &mut [WindowEntry], browser_cfg: &BrowserConfi
             })
             .collect();
 
+        let target_ids: Vec<String> = page_targets.iter().map(|t| t.id.clone()).collect();
+        let (target_to_win, win_bounds) =
+            if let Some(browser_ws) = get_browser_ws_url(&flavor, port).await {
+                map_targets_to_cdp_windows(&browser_ws, &target_ids).await
+            } else {
+                (HashMap::new(), HashMap::new())
+            };
+
         let mut tasks = Vec::with_capacity(page_targets.len());
         for target in page_targets {
             let sem_clone = Arc::clone(&sem);
+            let wid = target_to_win.get(&target.id).copied();
             tasks.push(tokio::spawn(async move {
                 let yt_timestamp = if is_youtube_watch_url(&target.url) {
                     if let Some(ws) = &target.ws_url {
@@ -376,26 +560,138 @@ pub async fn attach_tabs(windows: &mut [WindowEntry], browser_cfg: &BrowserConfi
                 } else {
                     None
                 };
-
-                BrowserTab {
-                    url: target.url,
-                    title: target.title,
-                    cdp_target_id: target.id,
-                    youtube_timestamp_secs: yt_timestamp,
-                    is_active: false,
-                }
+                let url = if redact_secrets {
+                    redact_url_secrets(&target.url)
+                } else {
+                    target.url
+                };
+                (
+                    wid,
+                    BrowserTab {
+                        url,
+                        title: target.title,
+                        cdp_target_id: target.id,
+                        youtube_timestamp_secs: yt_timestamp,
+                        is_active: false,
+                    },
+                )
             }));
         }
 
-        let mut tabs = Vec::with_capacity(tasks.len());
+        let mut tabs_by_win: BTreeMap<i64, Vec<BrowserTab>> = BTreeMap::new();
+        let mut ungrouped_tabs: Vec<BrowserTab> = Vec::new();
         for task in tasks {
-            if let Ok(tab) = task.await {
-                tabs.push(tab);
+            if let Ok((wid_opt, tab)) = task.await {
+                if let Some(wid) = wid_opt {
+                    tabs_by_win.entry(wid).or_default().push(tab);
+                } else {
+                    ungrouped_tabs.push(tab);
+                }
             }
         }
 
-        info!("CDP {:?} port {}: {} tabs captured", flavor, port, tabs.len());
-        entry.browser_tabs = Some(tabs);
+        if tabs_by_win.is_empty() {
+            // Browser-level grouping unavailable: attach flat tab list to primary window
+            if let Some(&first_idx) = indices.first() {
+                info!(
+                    "CDP {:?} port {}: {} tabs captured (flat)",
+                    flavor,
+                    port,
+                    ungrouped_tabs.len()
+                );
+                windows[first_idx].browser_tabs = Some(ungrouped_tabs);
+                windows[first_idx].tab_capture_source = TabCaptureSource::Cdp;
+            }
+            continue;
+        }
+
+        // Match each CDP windowId to the closest WindowEntry by bounds (greedy closest match)
+        let mut remaining_entries: HashSet<usize> = indices.iter().copied().collect();
+        for (wid, mut tabs) in tabs_by_win {
+            let target_idx = if let Some(b_rect) = win_bounds.get(&wid) {
+                remaining_entries
+                    .iter()
+                    .copied()
+                    .min_by_key(|&i| rect_distance(&windows[i].rect, b_rect))
+            } else {
+                remaining_entries.iter().copied().min()
+            };
+
+            if let Some(entry_idx) = target_idx {
+                remaining_entries.remove(&entry_idx);
+                if !ungrouped_tabs.is_empty() {
+                    tabs.append(&mut ungrouped_tabs);
+                }
+                windows[entry_idx].browser_window_id = Some(wid);
+                windows[entry_idx].tab_capture_source = TabCaptureSource::Cdp;
+                windows[entry_idx].browser_tabs = Some(tabs);
+            } else if let Some(&first_idx) = indices.first() {
+                windows[first_idx]
+                    .browser_tabs
+                    .get_or_insert_with(Vec::new)
+                    .extend(tabs);
+            }
+        }
+
+        info!(
+            "CDP {:?} port {}: tabs grouped across {} window(s)",
+            flavor,
+            port,
+            indices.len()
+        );
+    }
+
+    // 2. Offline local session-file fallback for non-CDP browsers (Chrome/Brave/Edge/Firefox)
+    for (_, (flavor, indices)) in non_cdp_groups {
+        let Some(&first_idx) = indices.first() else {
+            continue;
+        };
+        let cmdline = windows[first_idx].cmdline_args.clone();
+        let mut local_wins = session_files::read_local_browser_windows(&flavor, &cmdline);
+        if local_wins.is_empty() {
+            continue;
+        }
+        if redact_secrets {
+            for lw in &mut local_wins {
+                for t in &mut lw.tabs {
+                    t.url = redact_url_secrets(&t.url);
+                }
+            }
+        }
+
+        // Match local session windows strictly by window title so stale/unmatched
+        // local session windows never attach phantom tabs onto unrelated OS windows.
+        let mut remaining_local: Vec<Option<session_files::LocalBrowserWindow>> =
+            local_wins.into_iter().map(Some).collect();
+        let mut attached_count = 0usize;
+
+        for &entry_idx in &indices {
+            let win_title_lower = windows[entry_idx].title.to_ascii_lowercase();
+            let matched_pos = remaining_local.iter().position(|opt| {
+                let Some(lw) = opt else {
+                    return false;
+                };
+                lw.tabs.iter().any(|t| {
+                    let tl = t.title.trim().to_ascii_lowercase();
+                    !tl.is_empty() && win_title_lower.contains(&tl)
+                })
+            });
+
+            if let Some(pos) = matched_pos {
+                if let Some(lw) = remaining_local[pos].take() {
+                    windows[entry_idx].browser_window_id = Some(lw.window_id);
+                    windows[entry_idx].tab_capture_source = TabCaptureSource::LocalSessionFile;
+                    windows[entry_idx].browser_tabs = Some(lw.tabs);
+                    attached_count += 1;
+                }
+            }
+        }
+        info!(
+            "Local session fallback for {:?}: matched {} of {} open window(s)",
+            flavor,
+            attached_count,
+            indices.len()
+        );
     }
 }
 
@@ -474,7 +770,6 @@ mod tests {
 
     #[test]
     fn decode_chunked_body_works_across_split_utf8() {
-        // Split a 4-byte emoji (🔥 = F0 9F 94 A5) across two chunks!
         let raw = b"2\r\n\xF0\x9F\r\n2\r\n\x94\xA5\r\n0\r\n\r\n";
         let decoded = decode_chunked_bytes(raw).unwrap();
         assert_eq!(String::from_utf8(decoded).unwrap(), "🔥");
@@ -497,5 +792,18 @@ mod tests {
             ]),
             Some(9444)
         );
+    }
+
+    #[test]
+    fn redacts_sensitive_url_params_and_cli_flags() {
+        assert_eq!(
+            redact_url_secrets("https://app.test/cb?code=secret123&view=1#top"),
+            "https://app.test/cb?code=[REDACTED]&view=1#top"
+        );
+        assert_eq!(
+            redact_cmdline_arg("--api-key=supersecret"),
+            "--api-key=[REDACTED]"
+        );
+        assert_eq!(redact_cmdline_arg("--profile=work"), "--profile=work");
     }
 }

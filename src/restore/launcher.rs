@@ -16,7 +16,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_SHOWNORMAL,
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow,
+    SW_RESTORE, SW_SHOWNORMAL,
 };
 
 const STILL_ACTIVE_CODE: u32 = 259;
@@ -102,77 +103,99 @@ fn exe_basename_for_pid(pid: u32) -> Option<String> {
 }
 
 /// Wait for either `pid` or any newly-appeared visible window matching `exe_path`.
+/// Returns `Err` immediately if the launched process exits with a non-zero crash code
+/// and no handoff window appears within a brief grace period.
 pub async fn wait_for_window(
     exe_path: &str,
     pid: u32,
     existing: &HashSet<isize>,
     timeout: Duration,
-) -> Option<HWND> {
+) -> anyhow::Result<HWND> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut exited_at: Option<(tokio::time::Instant, u32)> = None;
+
     while tokio::time::Instant::now() < deadline {
         if let Some(hwnd) = find_window_for_pid(pid) {
-            return Some(hwnd);
+            return Ok(hwnd);
         }
 
-        if !is_pid_running(pid) || pid == 0 {
-            let current = snapshot_hwnds_for_exe(exe_path);
-            if let Some(&new_raw) = current.difference(existing).next() {
-                return Some(HWND(new_raw as *mut std::ffi::c_void));
-            }
-        } else {
-            // Even when a browser/single-instance process stays alive, check if a new window
-            // appeared on a worker/browser process.
-            let current = snapshot_hwnds_for_exe(exe_path);
-            if let Some(&new_raw) = current.difference(existing).next() {
-                return Some(HWND(new_raw as *mut std::ffi::c_void));
+        let current = snapshot_hwnds_for_exe(exe_path);
+        if let Some(&new_raw) = current.difference(existing).next() {
+            return Ok(HWND(new_raw as *mut std::ffi::c_void));
+        }
+
+        if pid != 0 {
+            if let Some(exit_code) = process_exit_code(pid) {
+                let (since, recorded_code) =
+                    *exited_at.get_or_insert((tokio::time::Instant::now(), exit_code));
+                if recorded_code != 0 && since.elapsed() >= Duration::from_millis(1500) {
+                    anyhow::bail!(
+                        "Process exited shortly after launch (exit code 0x{recorded_code:08X})"
+                    );
+                }
             }
         }
 
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    None
+
+    anyhow::bail!("Window did not appear within {}s", timeout.as_secs())
 }
 
 /// Launch an app and wait up to `timeout` for its window to appear.
-/// Returns `Err` if the process failed to start or no window appeared within `timeout`.
 pub async fn launch_and_wait(entry: &WindowEntry, timeout: Duration) -> anyhow::Result<HWND> {
     let args = crate::snapshot::apps::build_launch_args(entry);
     let existing = snapshot_hwnds_for_exe(&entry.exe_path);
     let pid = launch_process(&entry.exe_path, &args, entry.working_dir.as_deref())?;
 
-    if let Some(hwnd) = wait_for_window(&entry.exe_path, pid, &existing, timeout).await {
-        return Ok(hwnd);
+    match wait_for_window(&entry.exe_path, pid, &existing, timeout).await {
+        Ok(hwnd) => Ok(hwnd),
+        Err(e) => {
+            warn!("Launch/window wait failed for '{}' (pid {}): {e}", entry.title, pid);
+            Err(e)
+        }
     }
-
-    warn!(
-        "Window for '{}' (pid {}) did not appear within {:?}",
-        entry.title, pid, timeout
-    );
-    anyhow::bail!("Window did not appear within {}s", timeout.as_secs())
 }
 
-fn is_pid_running(pid: u32) -> bool {
+fn process_exit_code(pid: u32) -> Option<u32> {
     if pid == 0 {
-        return false;
+        return None;
     }
     unsafe {
         let Ok(raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
+            return Some(0);
         };
         let handle = OwnedHandle(raw);
         let mut code = 0u32;
-        GetExitCodeProcess(handle.0, &mut code).is_ok() && code == STILL_ACTIVE_CODE
+        if GetExitCodeProcess(handle.0, &mut code).is_ok() && code != STILL_ACTIVE_CODE {
+            Some(code)
+        } else {
+            None
+        }
     }
 }
 
-/// Launch a browser with preserved profile flags and URLs batched within the
-/// Windows `CreateProcessW` command-line character limit.
+/// Bring an existing window to the foreground (used by ConflictPolicy::FocusExisting).
+pub fn focus_hwnd_raw(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Launch a browser with preserved profile flags, optional `--new-window`, and URLs batched
+/// within the Windows `CreateProcessW` command-line character limit.
 pub fn launch_browser(
     exe_path: &str,
     orig_cmdline_args: &[String],
     working_dir: Option<&str>,
     urls: &[String],
     cdp_port: Option<u16>,
+    new_window: bool,
 ) -> anyhow::Result<u32> {
     // Preserve profile/user-data flags while dropping argv[0], old remote debugging flags, and raw URLs.
     let mut base_args: Vec<String> = orig_cmdline_args
@@ -186,6 +209,15 @@ pub fn launch_browser(
         })
         .cloned()
         .collect();
+
+    if new_window && !base_args.iter().any(|a| a == "--new-window" || a == "-new-window") {
+        let is_firefox = Path::new(exe_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("firefox.exe"))
+            .unwrap_or(false);
+        base_args.push(if is_firefox { "-new-window" } else { "--new-window" }.to_string());
+    }
 
     if let Some(port) = cdp_port {
         base_args.push(format!("--remote-debugging-port={port}"));

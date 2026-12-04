@@ -26,6 +26,10 @@ pub fn classify_and_enrich(entry: &mut WindowEntry) {
             cdp_port: None,
             flavor: BrowserFlavor::Edge,
         },
+        "firefox.exe" => AppKind::Browser {
+            cdp_port: None,
+            flavor: BrowserFlavor::Firefox,
+        },
 
         // ── VSCode ────────────────────────────────────────────────────────────
         "code.exe" => {
@@ -260,6 +264,8 @@ mod tests {
             placement: WindowPlacement::Normal,
             app_kind: AppKind::Generic,
             browser_tabs: None,
+            browser_window_id: None,
+            tab_capture_source: crate::model::TabCaptureSource::None,
             open_file: None,
         }
     }

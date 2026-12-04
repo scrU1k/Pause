@@ -6,6 +6,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod crash;
 mod failsafe;
 mod gui;
 mod icons;
@@ -16,19 +17,25 @@ mod store;
 mod tray;
 mod triggers;
 
-use config::Config;
+use config::{Config, ConflictPolicy};
 use model::SnapshotTrigger;
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 use tracing::{error, info, warn};
 use tray::{build_tray, rebuild_menu, resolve_command, TrayCommand};
 use tray_icon::menu::MenuEvent;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Storage::FileSystem::{
     FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
@@ -41,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
+const IPC_PIPE_NAME: &str = r"\\.\pipe\PauseSessionSnapshotIpc";
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -137,7 +145,41 @@ fn parse_gui_initial_tab(args: &[String]) -> gui::Tab {
     gui::Tab::Snapshots
 }
 
+fn parse_cli_conflict_policy(args: &[String]) -> ConflictPolicy {
+    for arg in args.iter().skip(2) {
+        if let Some(val) = arg.strip_prefix("--conflict=") {
+            match val.to_ascii_lowercase().as_str() {
+                "skip" => return ConflictPolicy::SkipRunning,
+                "focus" => return ConflictPolicy::FocusExisting,
+                "relaunch" | "duplicate" => return ConflictPolicy::LaunchDuplicate,
+                _ => {}
+            }
+        }
+    }
+    ConflictPolicy::LaunchDuplicate
+}
+
+/// Notify a running tray daemon over local Named Pipe IPC (best-effort).
+pub fn send_ipc_command(cmd: &str) {
+    let cmd = cmd.to_string();
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        rt.block_on(async move {
+            if let Ok(mut client) = ClientOptions::new().open(IPC_PIPE_NAME) {
+                let _ = client.write_all(format!("{cmd}\n").as_bytes()).await;
+            }
+        });
+    });
+}
+
 fn main() -> ExitCode {
+    crash::install_panic_hook();
+
     let args: Vec<String> = std::env::args().collect();
     let is_cli_mode = attach_parent_console_if_cli(&args);
 
@@ -169,9 +211,7 @@ fn run(args: &[String]) -> anyhow::Result<()> {
                 let save_result: anyhow::Result<()> = rt.block_on(async {
                     println!("Pause: capturing snapshot...");
                     let cfg = Config::load();
-                    let snap =
-                        snapshot::capture_all_with_config(SnapshotTrigger::Manual, &cfg.browsers)
-                            .await;
+                    let snap = snapshot::capture_all_with_config(SnapshotTrigger::Manual, &cfg).await;
                     let path = store::save_snapshot(&snap, &cfg)?;
                     println!("Snapshot successfully saved!");
                     println!("  File: {}", path.display());
@@ -206,7 +246,13 @@ fn run(args: &[String]) -> anyhow::Result<()> {
                 return Ok(());
             }
             "restore" => {
-                let target = args.get(2).map(|s| s.as_str()).unwrap_or("latest");
+                let target = args
+                    .get(2)
+                    .filter(|s| !s.starts_with("--"))
+                    .map(|s| s.as_str())
+                    .unwrap_or("latest");
+                let conflict_policy = parse_cli_conflict_policy(args);
+
                 let (mut snap, session_path) = if target == "latest" {
                     store::load_latest()?
                 } else {
@@ -229,10 +275,31 @@ fn run(args: &[String]) -> anyhow::Result<()> {
                         snap.captured_at,
                         snap.windows.len()
                     );
-                    let report = restore::restore_session(&mut snap, &session_path).await;
+                    let conflicts = restore::detect_running_conflicts(&snap, None);
+                    if !conflicts.is_empty() {
+                        println!(
+                            "Already-running apps detected ({}): {}",
+                            conflicts.len(),
+                            conflicts
+                                .iter()
+                                .map(|c| c.title.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        println!("Conflict policy: {:?}", conflict_policy);
+                    }
+                    let report = restore::restore_session_with_options(
+                        &mut snap,
+                        &session_path,
+                        restore::RestoreOptions {
+                            conflict_policy,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
                     println!(
-                        "Restore finished: {}/{} succeeded.",
-                        report.succeeded, report.total
+                        "Restore finished: {}/{} restored ({} skipped).",
+                        report.succeeded, report.total, report.skipped
                     );
                     if !report.failed.is_empty() {
                         println!(
@@ -253,22 +320,19 @@ fn run(args: &[String]) -> anyhow::Result<()> {
                 println!("  pause                    Launch the interactive GUI dashboard (default)");
                 println!("  pause snapshot           Capture current window/app state and save snapshot");
                 println!("  pause list               List all saved snapshots");
-                println!("  pause restore [latest]   Restore the most recent snapshot");
+                println!("  pause restore [latest] [--conflict=skip|focus|relaunch]");
                 println!("  pause restore <path>     Restore from a specific snapshot JSON");
                 println!("  pause tray               Run as system tray background daemon only");
                 println!("  pause help               Show this help message");
                 return Ok(());
             }
-            "gui" => {
-                // proceed below to launch GUI
-            }
+            "gui" => {}
             other => {
                 anyhow::bail!("Unknown command: '{other}'. Run 'pause help' for usage.");
             }
         }
     }
 
-    // Single-instance GUI check: focus existing window instead of spawning duplicates.
     let Some(_gui_guard) = acquire_single_instance(w!("Local\\PauseSessionSnapshotGui")) else {
         focus_existing_gui_window();
         return Ok(());
@@ -284,32 +348,195 @@ fn run(args: &[String]) -> anyhow::Result<()> {
     let config = Arc::new(Mutex::new(loaded_cfg));
 
     let incomplete_restores = failsafe::check_incomplete_restore();
+    let crash_logs = crash::recent_crash_logs();
     let initial_tab = parse_gui_initial_tab(args);
 
-    // Only spawn the shutdown/sleep trigger listener if the tray daemon isn't already holding it.
     let _gui_trigger_guard = acquire_single_instance(w!("Local\\PauseSessionSnapshotTrigger"));
-    let trigger_handle = if _gui_trigger_guard.is_some() {
-        Some(triggers::spawn_trigger_listener(
+    let (unclean_sentinel, trigger_handle, checkpoint_stop) = if _gui_trigger_guard.is_some() {
+        let unclean = crash::check_and_arm_sentinel();
+        let th = triggers::spawn_trigger_listener(
             Arc::clone(&config),
             handle.clone(),
             |trigger, cfg, rt_h| {
                 triggers::run_capture_bounded(trigger, cfg, rt_h);
             },
-        ))
+            Some(Box::new(|cfg, rt_h| {
+                rt_h.spawn(async move {
+                    let snap =
+                        snapshot::capture_all_with_config(SnapshotTrigger::Manual, &cfg).await;
+                    if let Ok(path) = store::save_snapshot(&snap, &cfg) {
+                        info!("Hotkey snapshot saved: {}", path.display());
+                        tray::notify(
+                            "Pause — Hotkey Snapshot",
+                            &format!(
+                                "Saved {} windows across {} desktops",
+                                snap.windows.len(),
+                                snap.virtual_desktops.len()
+                            ),
+                        );
+                    }
+                });
+            })),
+        );
+        let stop_flag = spawn_auto_checkpoint_task(&handle, Arc::clone(&config), None, 0);
+        (unclean, Some(th), Some(stop_flag))
     } else {
         info!("Another Pause instance already owns the trigger listener");
-        None
+        (None, None, None)
     };
 
     info!("Launching Pause Modern GUI Dashboard...");
-    let gui_res = gui::run_gui(handle, config, cfg_warning, incomplete_restores, initial_tab);
+    let gui_res = gui::run_gui(
+        handle,
+        Arc::clone(&config),
+        cfg_warning,
+        incomplete_restores,
+        unclean_sentinel,
+        crash_logs,
+        initial_tab,
+        trigger_handle.clone(),
+    );
 
+    if let Some(flag) = checkpoint_stop {
+        flag.store(true, Ordering::Relaxed);
+    }
     if let Some(th) = trigger_handle {
         th.stop();
+        crash::mark_clean_exit();
+    }
+
+    // If minimize_to_tray_on_close is enabled and no tray daemon is running, spawn it seamlessly.
+    let spawn_tray = {
+        let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.minimize_to_tray_on_close
+    };
+    if gui_res.is_ok() && spawn_tray {
+        if let Some(probe) = acquire_single_instance(w!("Local\\PauseSessionSnapshotDaemon")) {
+            drop(probe);
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("tray").spawn();
+            }
+        }
     }
 
     gui_res.map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
+}
+
+/// Compute a fast fingerprint of the current visible layout to avoid redundant auto-checkpoints.
+fn layout_fingerprint(cfg: &Config) -> Option<u64> {
+    let entries = snapshot::windows::enumerate_windows().ok()?;
+    let mut hasher = DefaultHasher::new();
+    for e in entries {
+        if cfg.is_exe_excluded(&e.exe_path) {
+            continue;
+        }
+        e.exe_path.hash(&mut hasher);
+        e.desktop_id.hash(&mut hasher);
+        e.title.hash(&mut hasher);
+        e.rect.left.hash(&mut hasher);
+        e.rect.top.hash(&mut hasher);
+        e.rect.right.hash(&mut hasher);
+        e.rect.bottom.hash(&mut hasher);
+        (e.placement as u8).hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+fn spawn_auto_checkpoint_task(
+    rt_handle: &tokio::runtime::Handle,
+    config: Arc<Mutex<Config>>,
+    refresh_tx: Option<std::sync::mpsc::Sender<()>>,
+    tray_thread_id: u32,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+
+    rt_handle.spawn(async move {
+        let mut last_hash: Option<u64> = None;
+        let mut last_run = std::time::Instant::now();
+
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if stop_clone.load(Ordering::Relaxed) {
+                break;
+            }
+            let cfg = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if cfg.auto_checkpoint_mins == 0 {
+                continue;
+            }
+            let interval = Duration::from_secs(cfg.auto_checkpoint_mins as u64 * 60);
+            if last_run.elapsed() < interval {
+                continue;
+            }
+            last_run = std::time::Instant::now();
+
+            let fp = layout_fingerprint(&cfg);
+            if fp.is_some() && fp == last_hash {
+                continue;
+            }
+            last_hash = fp;
+
+            let snap =
+                snapshot::capture_all_with_config(SnapshotTrigger::AutoCheckpoint, &cfg).await;
+            if !snap.windows.is_empty() {
+                if let Ok(path) = store::save_snapshot(&snap, &cfg) {
+                    info!("Dirty-checked auto-checkpoint saved: {}", path.display());
+                    if let Some(ref tx) = refresh_tx {
+                        let _ = tx.send(());
+                        if tray_thread_id != 0 {
+                            unsafe {
+                                let _ = PostThreadMessageW(
+                                    tray_thread_id,
+                                    WM_APP_WAKE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    stop
+}
+
+fn spawn_ipc_server(
+    rt_handle: &tokio::runtime::Handle,
+    cmd_tx: std::sync::mpsc::Sender<String>,
+    tray_thread_id: u32,
+) {
+    rt_handle.spawn(async move {
+        loop {
+            let Ok(server) = ServerOptions::new()
+                .first_pipe_instance(false)
+                .create(IPC_PIPE_NAME)
+            else {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            };
+            if server.connect().await.is_err() {
+                continue;
+            }
+            let tx = cmd_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(server);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_ok() {
+                    let trimmed = line.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let _ = tx.send(trimmed);
+                        unsafe {
+                            let _ =
+                                PostThreadMessageW(tray_thread_id, WM_APP_WAKE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn config_mtime() -> Option<SystemTime> {
@@ -347,6 +574,7 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
 
     let (refresh_tx, refresh_rx) = std::sync::mpsc::channel::<()>();
     let (menu_tx, menu_rx) = std::sync::mpsc::channel::<MenuEvent>();
+    let (ipc_tx, ipc_rx) = std::sync::mpsc::channel::<String>();
 
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         let _ = menu_tx.send(ev);
@@ -356,7 +584,13 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
     }));
 
     let _trigger_guard = acquire_single_instance(w!("Local\\PauseSessionSnapshotTrigger"));
+    let _unclean = crash::check_and_arm_sentinel();
+
     let refresh_tx_trig = refresh_tx.clone();
+    let refresh_tx_hk = refresh_tx.clone();
+    let active_tasks = Arc::new(AtomicUsize::new(0));
+    let hk_tasks = Arc::clone(&active_tasks);
+
     let trigger_handle = triggers::spawn_trigger_listener(
         Arc::clone(&config),
         rt.handle().clone(),
@@ -367,20 +601,60 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
                 let _ = PostThreadMessageW(tray_thread_id, WM_APP_WAKE, WPARAM(0), LPARAM(0));
             }
         },
+        Some(Box::new(move |cfg, rt_h| {
+            let tx = refresh_tx_hk.clone();
+            let tasks = Arc::clone(&hk_tasks);
+            tasks.fetch_add(1, Ordering::Relaxed);
+            rt_h.spawn(async move {
+                let snap = snapshot::capture_all_with_config(SnapshotTrigger::Manual, &cfg).await;
+                match store::save_snapshot(&snap, &cfg) {
+                    Ok(path) => {
+                        info!("Hotkey snapshot saved: {}", path.display());
+                        let _ = tx.send(());
+                        unsafe {
+                            let _ = PostThreadMessageW(
+                                tray_thread_id,
+                                WM_APP_WAKE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        tray::notify(
+                            "Pause — Hotkey Snapshot",
+                            &format!(
+                                "Saved {} windows across {} desktops",
+                                snap.windows.len(),
+                                snap.virtual_desktops.len()
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        error!("Hotkey save failed: {e}");
+                        tray::notify("Pause — save failed", &e.to_string());
+                    }
+                }
+                tasks.fetch_sub(1, Ordering::Relaxed);
+            });
+        })),
     );
 
+    let checkpoint_stop = spawn_auto_checkpoint_task(
+        rt.handle(),
+        Arc::clone(&config),
+        Some(refresh_tx.clone()),
+        tray_thread_id,
+    );
+    spawn_ipc_server(rt.handle(), ipc_tx, tray_thread_id);
+
     let sessions = store::list_sessions();
-    let mut last_session_names: Vec<String> = sessions.iter().map(|s| s.filename.clone()).collect();
+    let mut last_session_names: Vec<String> = sessions.iter().map(|s| s.label.clone()).collect();
     let (tray_icon, mut commands) = build_tray(&sessions)?;
     info!("Tray icon created — Pause running in tray");
 
     let dir_watch = watch_data_dir();
-    let active_tasks = Arc::new(AtomicUsize::new(0));
     let mut exiting = false;
 
     while !exiting {
-        // Wait at 0% idle CPU until either a Win32/tray/thread message arrives OR
-        // a file changes in %APPDATA%\Pause\ (config.toml / sessions/*.json).
         unsafe {
             let mut wait_handles = [HANDLE::default()];
             let wait_opt = if let Some(ref w) = dir_watch {
@@ -399,7 +673,6 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
 
             if wait_opt.is_some() && res == WAIT_OBJECT_0 {
                 let _ = FindNextChangeNotification(wait_handles[0]);
-                // Reload config if modified externally (e.g. by GUI settings).
                 let current_mtime = config_mtime();
                 if current_mtime != last_cfg_mtime {
                     last_cfg_mtime = current_mtime;
@@ -408,7 +681,8 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
                         warn!("Tray config reload warning: {w}");
                     } else {
                         *config.lock().unwrap_or_else(|e| e.into_inner()) = new_cfg;
-                        info!("Reloaded config.toml into running tray daemon");
+                        trigger_handle.reload_hotkey();
+                        info!("Reloaded config.toml & hotkey into running tray daemon");
                     }
                 }
                 let _ = refresh_tx.send(());
@@ -421,10 +695,38 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
             }
         }
 
+        while let Ok(ipc_cmd) = ipc_rx.try_recv() {
+            match ipc_cmd.as_str() {
+                "RELOAD_CONFIG" => {
+                    let (new_cfg, warn_msg) = Config::load_checked();
+                    if warn_msg.is_none() {
+                        *config.lock().unwrap_or_else(|e| e.into_inner()) = new_cfg;
+                        trigger_handle.reload_hotkey();
+                        info!("IPC reloaded config & hotkey");
+                    }
+                }
+                "OPEN_GUI" => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).arg("gui").spawn();
+                    }
+                }
+                "OPEN_SETTINGS" => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe)
+                            .args(["gui", "--tab=settings"])
+                            .spawn();
+                    }
+                }
+                "REFRESH_MENU" => {
+                    let _ = refresh_tx.send(());
+                }
+                _ => {}
+            }
+        }
+
         while refresh_rx.try_recv().is_ok() {
             let updated = store::list_sessions();
-            let updated_names: Vec<String> =
-                updated.iter().map(|s| s.filename.clone()).collect();
+            let updated_names: Vec<String> = updated.iter().map(|s| s.label.clone()).collect();
             if updated_names != last_session_names {
                 last_session_names = updated_names;
                 match rebuild_menu(&tray_icon, &updated) {
@@ -464,7 +766,7 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
                             info!("Manual snapshot requested");
                             let snap = snapshot::capture_all_with_config(
                                 SnapshotTrigger::Manual,
-                                &cfg.browsers,
+                                &cfg,
                             )
                             .await;
                             match store::save_snapshot(&snap, &cfg) {
@@ -540,7 +842,8 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
         }
     }
 
-    // Drain any in-flight tray snapshot/restore task up to 5s before tearing down runtime.
+    checkpoint_stop.store(true, Ordering::Relaxed);
+
     let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
     while active_tasks.load(Ordering::Relaxed) > 0 && std::time::Instant::now() < drain_deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -548,6 +851,7 @@ fn run_tray_loop(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
 
     MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
     trigger_handle.stop();
+    crash::mark_clean_exit();
     drop(tray_icon);
     Ok(())
 }

@@ -3,37 +3,36 @@
 pub mod apps;
 pub mod browsers;
 pub mod desktops;
+pub mod monitors;
+pub mod session_files;
 pub mod windows;
 
-use crate::config::BrowserConfig;
+use crate::config::Config;
 use crate::model::{SessionSnapshot, SnapshotTrigger};
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-/// Capture the full current session and return a populated snapshot.
-#[allow(dead_code)]
-pub async fn capture_all(trigger: SnapshotTrigger) -> SessionSnapshot {
-    capture_all_with_config(trigger, &BrowserConfig::default()).await
-}
-
+/// Capture the full current session using full `Config` (exclusions, secret redaction, browser ports).
 pub async fn capture_all_with_config(
     trigger: SnapshotTrigger,
-    browser_cfg: &BrowserConfig,
+    cfg: &Config,
 ) -> SessionSnapshot {
-    capture_all_with_budget(trigger, browser_cfg, None).await
+    capture_all_with_budget(trigger, cfg, None).await
 }
 
-/// Capture virtual desktops + windows synchronously first, then enrich browser tabs via CDP
-/// within an optional `cdp_budget` so a slow/closing browser during Windows shutdown never
-/// discards already-captured desktop and window state.
+/// Capture monitors + virtual desktops + windows synchronously first, apply exclusions/redaction,
+/// then enrich browser tabs via CDP / local session files within an optional `cdp_budget`.
 pub async fn capture_all_with_budget(
     trigger: SnapshotTrigger,
-    browser_cfg: &BrowserConfig,
+    cfg: &Config,
     cdp_budget: Option<Duration>,
 ) -> SessionSnapshot {
     let mut snap = SessionSnapshot::new(trigger);
 
     info!("Pause: starting snapshot (trigger={:?})", snap.trigger);
+
+    snap.monitors = monitors::enumerate_monitors();
+    info!("  monitors: {}", snap.monitors.len());
 
     match desktops::enumerate_virtual_desktops() {
         Ok(desktops) => {
@@ -47,8 +46,16 @@ pub async fn capture_all_with_budget(
 
     match windows::enumerate_windows() {
         Ok(mut entries) => {
-            info!("  windows captured: {}", entries.len());
+            entries.retain(|e| !cfg.is_exe_excluded(&e.exe_path));
+            info!("  windows captured (after exclusions): {}", entries.len());
             for entry in &mut entries {
+                if cfg.redact_secrets {
+                    entry.cmdline_args = entry
+                        .cmdline_args
+                        .iter()
+                        .map(|a| browsers::redact_cmdline_arg(a))
+                        .collect();
+                }
                 apps::classify_and_enrich(entry);
             }
             snap.windows = entries;
@@ -60,15 +67,21 @@ pub async fn capture_all_with_budget(
 
     match cdp_budget {
         Some(budget) => {
-            if tokio::time::timeout(budget, browsers::attach_tabs(&mut snap.windows, browser_cfg))
-                .await
-                .is_err()
+            if tokio::time::timeout(
+                budget,
+                browsers::attach_tabs(&mut snap.windows, &cfg.browsers, cfg.redact_secrets),
+            )
+            .await
+            .is_err()
             {
-                warn!("  CDP tab capture timed out after {:?} — saving window snapshot anyway", budget);
+                warn!(
+                    "  CDP tab capture timed out after {:?} — saving window snapshot anyway",
+                    budget
+                );
             }
         }
         None => {
-            browsers::attach_tabs(&mut snap.windows, browser_cfg).await;
+            browsers::attach_tabs(&mut snap.windows, &cfg.browsers, cfg.redact_secrets).await;
         }
     }
 
