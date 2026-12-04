@@ -30,6 +30,38 @@ pub enum Tab {
     Privacy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivacySubTab {
+    Overview,
+    PrivacyPolicy,
+    TermsOfService,
+    Limitations,
+    License,
+}
+
+const KNOWN_LIMITATIONS: &[(&str, &str)] = &[
+    (
+        "Browser CDP vs Local Session-File Timing",
+        "Exact live tabs and YouTube playback timestamps require --remote-debugging-port. Without CDP, Pause reads only the single newest on-disk browser session file; tabs not yet flushed, profiles without 'Continue where you left off', or sandboxed Store/MSIX Firefox paths may yield empty tab lists. Incognito/Private windows are excluded by design.",
+    ),
+    (
+        "Chromium Split Tabs & Tab Groups",
+        "Restoring browsers via --new-window preserves separate windows and exact tab order, whereas internal Chromium split-tab panes, tab groups, and non-CDP playback timestamps cannot be reproduced via launch flags.",
+    ),
+    (
+        "Elevated (Administrator) Apps & UIPI",
+        "Pause runs as a standard user (asInvoker). Windows User Interface Privilege Isolation (UIPI) prevents non-elevated apps from inspecting command lines or moving windows belonging to Run-as-Administrator processes.",
+    ),
+    (
+        "Shutdown Capture Window (WM_QUERYENDSESSION)",
+        "Windows grants applications only a short grace window during shutdown or restart. Forced restarts or sudden power loss can interrupt capture, in which case Pause falls back to the latest dirty-checked auto-checkpoint.",
+    ),
+    (
+        "Unsaved Buffers, UWP Apps & Monitor Changes",
+        "Pause restores launched programs, window placements (scaled proportionally if monitor layouts change), virtual desktops, and supported file/URI targets — not unsaved in-memory edits or complex internal UWP panes.",
+    ),
+];
+
 pub enum GuiEvent {
     SnapshotCompleted(Result<(SessionSnapshot, PathBuf), String>),
     RestoreCompleted(Result<(RestoreReport, PathBuf), String>),
@@ -48,6 +80,7 @@ pub enum StatusKind {
 
 pub struct PauseApp {
     active_tab: Tab,
+    privacy_subtab: PrivacySubTab,
     sessions: Vec<SessionMeta>,
     selected_session_path: Option<PathBuf>,
     selected_session: Option<SessionSnapshot>,
@@ -155,6 +188,7 @@ impl PauseApp {
 
         let mut app = Self {
             active_tab: initial_tab,
+            privacy_subtab: PrivacySubTab::Overview,
             sessions,
             selected_session_path,
             selected_session,
@@ -210,6 +244,18 @@ impl PauseApp {
 
     fn apply_fonts(ctx: &egui::Context) {
         let mut fonts = egui::FontDefinitions::default();
+
+        // Primary UI font: embedded Google Font (Fredoka, SIL OFL-1.1)
+        const FREDOKA_REGULAR: &[u8] = include_bytes!("../assets/fonts/Fredoka-Regular.ttf");
+        fonts.font_data.insert(
+            "fredoka".to_owned(),
+            Arc::new(egui::FontData::from_static(FREDOKA_REGULAR)),
+        );
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            list.insert(0, "fredoka".to_owned());
+        }
+
+        // System fallback for symbols/scripts outside Fredoka's glyph set
         let segoe_path = Path::new(r"C:\Windows\Fonts\segoeui.ttf");
         if let Ok(bytes) = std::fs::read(segoe_path) {
             fonts.font_data.insert(
@@ -217,9 +263,10 @@ impl PauseApp {
                 Arc::new(egui::FontData::from_owned(bytes)),
             );
             if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                list.insert(0, "segoe_ui".to_owned());
+                list.push("segoe_ui".to_owned());
             }
         }
+
         let consola_path = Path::new(r"C:\Windows\Fonts\consola.ttf");
         if let Ok(bytes) = std::fs::read(consola_path) {
             fonts.font_data.insert(
@@ -230,6 +277,10 @@ impl PauseApp {
                 list.insert(0, "consolas".to_owned());
             }
         }
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            list.push("fredoka".to_owned());
+        }
+
         ctx.set_fonts(fonts);
     }
 
@@ -664,7 +715,7 @@ impl eframe::App for PauseApp {
                         }
 
                         ui.add_space(10.0);
-                        self.tab_button(ui, Tab::Privacy, IconKind::Shield, "Privacy");
+                        self.tab_button(ui, Tab::Privacy, IconKind::Shield, "Privacy & Legal");
                         self.tab_button(ui, Tab::Settings, IconKind::Sliders, "Settings");
                         self.tab_button(ui, Tab::LiveDesktops, IconKind::Desktop, "Live Desktops");
                         self.tab_button(ui, Tab::Snapshots, IconKind::Camera, "Snapshots");
@@ -766,10 +817,16 @@ impl PauseApp {
                             );
                         },
                         |ui| {
-                            if ui.button("Got it").clicked() {
-                                self.config.privacy_notice_shown = true;
-                                self.persist_config("Privacy notice acknowledged");
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Privacy & Legal").clicked() {
+                                    self.active_tab = Tab::Privacy;
+                                    self.privacy_subtab = PrivacySubTab::PrivacyPolicy;
+                                }
+                                if ui.button("Got it").clicked() {
+                                    self.config.privacy_notice_shown = true;
+                                    self.persist_config("Privacy notice acknowledged");
+                                }
+                            });
                         },
                     );
                 });
@@ -1954,6 +2011,7 @@ impl PauseApp {
         ui.add_space(14.0);
 
         let mut should_save = false;
+        let mut jump_to_limitations = false;
 
         ScrollArea::vertical()
             .id_salt("settings_scroll")
@@ -2289,83 +2347,304 @@ impl PauseApp {
                                 let _ = std::process::Command::new("explorer").arg(dir).spawn();
                             }
                         });
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+
+                        egui::CollapsingHeader::new(
+                            RichText::new("Known Limitations & Possible Failure Modes")
+                                .size(15.0)
+                                .strong(),
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Pause respects Windows user-mode boundaries and browser sandboxes. Keep these operational limits in mind:",
+                                )
+                                .size(12.0)
+                                .color(Color32::from_rgb(155, 165, 180)),
+                            );
+                            ui.add_space(8.0);
+                            for (title, detail) in KNOWN_LIMITATIONS {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("•")
+                                            .size(13.0)
+                                            .color(Color32::from_rgb(245, 158, 11)),
+                                    );
+                                    ui.label(RichText::new(*title).size(12.5).strong());
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_space(14.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(*detail)
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(145, 155, 170)),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add_space(5.0);
+                            }
+                            ui.add_space(6.0);
+                            if ui.button("Open Full Breakdown & Legal Docs ->").clicked() {
+                                jump_to_limitations = true;
+                            }
+                        });
                     });
             });
 
+        if jump_to_limitations {
+            self.active_tab = Tab::Privacy;
+            self.privacy_subtab = PrivacySubTab::Limitations;
+        }
         if should_save {
             self.persist_config("Settings updated and saved");
         }
     }
 
     // ─────────────────────────────────────────────────────────────
-    // Privacy & About Tab
+    // Privacy, Legal & Limitations Tab
     // ─────────────────────────────────────────────────────────────
-    fn render_privacy_tab(&self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("Privacy & Offline Guarantee").size(18.0).strong());
-        ui.add_space(14.0);
-
-        Frame::new()
-            .fill(Color32::from_rgb(20, 28, 34))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(20, 184, 166)))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(20, 16))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    paint_icon(ui, IconKind::Shield, 26.0, Color32::from_rgb(45, 212, 191));
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Zero Network Connection · 100% Private")
-                                .size(15.0)
-                                .strong()
-                                .color(Color32::from_rgb(45, 212, 191)),
-                        );
-                        ui.label(
-                            RichText::new("Pause operates entirely locally on this computer. It contains no analytics, telemetry, or external connections.")
-                                .size(12.0)
-                                .color(Color32::from_rgb(180, 220, 215)),
-                        );
-                    });
-                });
+    fn render_privacy_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Privacy, Terms, License & Limitations").size(18.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("GPL-3.0-only · © 2026 U1krSh <dev@scrU1k.com>")
+                        .size(11.5)
+                        .color(Color32::from_rgb(130, 140, 155)),
+                );
             });
+        });
+        ui.add_space(10.0);
 
-        ui.add_space(16.0);
+        ui.horizontal_wrapped(|ui| {
+            for (sub, label) in [
+                (PrivacySubTab::Overview, "Offline Guarantee"),
+                (PrivacySubTab::PrivacyPolicy, "Privacy Policy"),
+                (PrivacySubTab::TermsOfService, "Terms of Service"),
+                (PrivacySubTab::Limitations, "Failure Modes & Limitations"),
+                (PrivacySubTab::License, "License & Fonts (GPLv3)"),
+            ] {
+                let selected = self.privacy_subtab == sub;
+                let resp = icon_button(
+                    ui,
+                    true,
+                    IconButtonStyle {
+                        icon: None,
+                        icon_size: 0.0,
+                        text: label,
+                        text_size: 12.5,
+                        strong: selected,
+                        text_color: if selected {
+                            Color32::from_rgb(45, 212, 191)
+                        } else {
+                            Color32::from_rgb(185, 195, 210)
+                        },
+                        fill: if selected {
+                            Color32::from_rgb(20, 44, 48)
+                        } else {
+                            Color32::from_rgb(26, 30, 38)
+                        },
+                        hover_fill: Color32::from_rgb(32, 42, 52),
+                        stroke: Stroke::new(
+                            1.0,
+                            if selected {
+                                Color32::from_rgb(20, 184, 166)
+                            } else {
+                                Color32::from_rgb(44, 52, 66)
+                            },
+                        ),
+                        padding: Margin::symmetric(12, 6),
+                        min_size: Vec2::ZERO,
+                    },
+                );
+                if resp.clicked() {
+                    self.privacy_subtab = sub;
+                }
+            }
+        });
+        ui.add_space(12.0);
 
+        ScrollArea::vertical()
+            .id_salt("privacy_legal_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| match self.privacy_subtab {
+                PrivacySubTab::Overview => {
+                    Frame::new()
+                        .fill(Color32::from_rgb(20, 28, 34))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(20, 184, 166)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(20, 16))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                paint_icon(
+                                    ui,
+                                    IconKind::Shield,
+                                    26.0,
+                                    Color32::from_rgb(45, 212, 191),
+                                );
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Zero Network Connection · 100% Private")
+                                            .size(15.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(45, 212, 191)),
+                                    );
+                                    ui.label(
+                                        RichText::new("Pause operates entirely locally on this computer. It contains no analytics, telemetry, or external connections.")
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(180, 220, 215)),
+                                    );
+                                });
+                            });
+                        });
+
+                    ui.add_space(14.0);
+
+                    Frame::new()
+                        .fill(Color32::from_rgb(24, 28, 35))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(20, 16))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("How Pause Safeguards Your Data").size(14.0).strong());
+                            ui.add_space(8.0);
+
+                            let points = [
+                                ("No Outbound Sockets", "No network requests are ever dispatched to the internet. The Windows app manifest explicitly declares zero internetClient capabilities."),
+                                ("Local Loopback Only", "Browser tab interrogation talks strictly to 127.0.0.1 / [::1] (your own browser's local DevTools port)."),
+                                ("Transparent Storage", "All snapshots are human-readable JSON files stored strictly under %APPDATA%\\Pause\\sessions\\ on your local drive."),
+                                ("No Incognito Tabs & Secret Redaction", "Incognito/private browser windows are excluded by design, and token/password URL params & CLI flags are redacted when enabled."),
+                            ];
+
+                            for (heading, body) in points {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("•")
+                                            .size(14.0)
+                                            .color(Color32::from_rgb(20, 184, 166)),
+                                    );
+                                    ui.label(RichText::new(heading).size(13.0).strong());
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_space(14.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(body)
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(140, 150, 165)),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                            }
+                        });
+                }
+                PrivacySubTab::PrivacyPolicy => {
+                    Self::render_doc_card(
+                        ui,
+                        "Privacy Policy",
+                        include_str!("../PRIVACY.md"),
+                        false,
+                    );
+                }
+                PrivacySubTab::TermsOfService => {
+                    Self::render_doc_card(
+                        ui,
+                        "Terms of Service",
+                        include_str!("../TERMS.md"),
+                        false,
+                    );
+                }
+                PrivacySubTab::Limitations => {
+                    Frame::new()
+                        .fill(Color32::from_rgb(24, 28, 35))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(20, 16))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Known Limitations & Possible Failure Modes")
+                                    .size(15.0)
+                                    .strong(),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Understanding OS and browser boundaries helps avoid surprises during capture or restore:",
+                                )
+                                .size(12.0)
+                                .color(Color32::from_rgb(145, 155, 170)),
+                            );
+                            ui.add_space(10.0);
+
+                            for (title, detail) in KNOWN_LIMITATIONS {
+                                ui.horizontal(|ui| {
+                                    paint_icon(
+                                        ui,
+                                        IconKind::Warning,
+                                        13.0,
+                                        Color32::from_rgb(245, 158, 11),
+                                    );
+                                    ui.label(RichText::new(*title).size(13.0).strong());
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_space(18.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(*detail)
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(160, 170, 185)),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                            }
+                        });
+                }
+                PrivacySubTab::License => {
+                    Self::render_doc_card(
+                        ui,
+                        "Third-Party & Font Notices (Fredoka OFL-1.1 + Crates)",
+                        include_str!("../THIRD_PARTY_NOTICES.md"),
+                        false,
+                    );
+                    ui.add_space(12.0);
+                    Self::render_doc_card(
+                        ui,
+                        "GNU General Public License v3.0 only (GPL-3.0-only)",
+                        include_str!("../LICENSE"),
+                        true,
+                    );
+                }
+            });
+    }
+
+    fn render_doc_card(ui: &mut egui::Ui, heading: &str, body: &str, monospace: bool) {
         Frame::new()
             .fill(Color32::from_rgb(24, 28, 35))
             .stroke(Stroke::new(1.0, Color32::from_rgb(40, 48, 60)))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(20, 16))
             .show(ui, |ui| {
-                ui.label(RichText::new("How Pause Safeguards Your Data").size(14.0).strong());
+                ui.label(RichText::new(heading).size(15.0).strong());
                 ui.add_space(8.0);
-
-                let points = [
-                    ("No Outbound Sockets", "No network requests are ever dispatched to the internet. The Windows app manifest explicitly declares zero internetClient capabilities."),
-                    ("Local Loopback Only", "Browser tab interrogation talks strictly to 127.0.0.1 / [::1] (your own browser's local DevTools port)."),
-                    ("Transparent Storage", "All snapshots are human-readable JSON files stored strictly under %APPDATA%\\Pause\\sessions\\ on your local drive."),
-                    ("No Incognito Tabs", "Incognito / private browser windows are strictly excluded by design for privacy."),
-                ];
-
-                for (heading, body) in points {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("•")
-                                .size(14.0)
-                                .color(Color32::from_rgb(20, 184, 166)),
-                        );
-                        ui.label(RichText::new(heading).size(13.0).strong());
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_space(14.0);
-                        ui.label(
-                            RichText::new(body)
-                                .size(12.0)
-                                .color(Color32::from_rgb(140, 150, 165)),
-                        );
-                    });
-                    ui.add_space(6.0);
+                let mut rt = RichText::new(body)
+                    .size(if monospace { 11.5 } else { 12.5 })
+                    .color(Color32::from_rgb(195, 204, 218));
+                if monospace {
+                    rt = rt.monospace();
                 }
+                ui.add(egui::Label::new(rt).wrap());
             });
     }
 }
@@ -2534,6 +2813,15 @@ fn parse_opt_port(s: &str) -> Result<Option<u16>, ()> {
     Ok(Some(p))
 }
 
+fn load_window_icon() -> egui::IconData {
+    const RGBA: &[u8] = include_bytes!("../assets/pause-64.rgba");
+    egui::IconData {
+        rgba: RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    }
+}
+
 /// Launch the Pause GUI application
 #[allow(clippy::too_many_arguments)]
 pub fn run_gui(
@@ -2550,6 +2838,7 @@ pub fn run_gui(
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 640.0])
             .with_min_inner_size([840.0, 520.0])
+            .with_icon(Arc::new(load_window_icon()))
             .with_title("Pause — Windows Session Snapshot"),
         ..Default::default()
     };

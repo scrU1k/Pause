@@ -3,8 +3,8 @@ name = "pause"
 version = "0.1.0"
 edition = "2021"
 description = "Windows session snapshot — save and restore your entire desktop state"
-authors = []
-license = "TBD"
+authors = ["U1krSh <dev@scrU1k.com>"]
+license = "GPL-3.0-only"
 
 [[bin]]
 name = "pause"
@@ -65,7 +65,7 @@ tracing-appender = "0.2"
 
 # Config file (TOML, stored in %APPDATA%\Pause\config.toml)
 toml = "0.8"
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.37.0", default-features = false, features = ["glow"] }
 
 [profile.release]
 opt-level = "z"      # minimize binary size

@@ -364,8 +364,11 @@ stored locally on your device at:
 Snapshots may contain window titles, file paths, and browser URLs.
 They are never shared outside your device.
 
-A full Privacy Policy, Terms of Service, and License are available at:
-[link — to be added]
+A full Privacy Policy, Terms of Service, and License are available in:
+- `LICENSE` (`GPL-3.0-only`)
+- `PRIVACY.md`
+- `TERMS.md`
+- `THIRD_PARTY_NOTICES.md`
 ```
 
 ---

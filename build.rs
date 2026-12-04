@@ -3,8 +3,10 @@
 // user app with NO internetClient / internetClientServer capabilities.
 
 fn main() {
+    println!("cargo:rerun-if-changed=assets/pause.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winres::WindowsResource::new();
+        res.set_icon("assets/pause.ico");
         res.set_manifest(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
   <assemblyIdentity

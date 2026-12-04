@@ -173,10 +173,8 @@ pub fn notify(title: &str, body: &str) {
 }
 
 fn load_icon() -> anyhow::Result<tray_icon::Icon> {
-    const W: u32 = 32;
-    const H: u32 = 32;
-    let rgba: Vec<u8> = (0..W * H)
-        .flat_map(|_| [0x0D_u8, 0x94, 0x88, 0xFF])
-        .collect();
-    Ok(tray_icon::Icon::from_rgba(rgba, W, H)?)
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const RGBA: &[u8] = include_bytes!("../assets/pause-64.rgba");
+    Ok(tray_icon::Icon::from_rgba(RGBA.to_vec(), W, H)?)
 }

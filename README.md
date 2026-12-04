@@ -75,4 +75,24 @@ For browser tabs and YouTube playback timestamps to be captured via CDP:
 
 - **Config**: `%APPDATA%\Pause\config.toml`
 - **Session Snapshots**: `%APPDATA%\Pause\sessions\YYYY-MM-DD_HH-MM-SS_<trigger>.json`
-- **Logs**: `%APPDATA%\Pause\logs\pause.log.<date>`
+- **Logs & Crash Recovery**: `%APPDATA%\Pause\logs\pause.log.<date>` and `%APPDATA%\Pause\runtime_state.json`
+
+---
+
+## ⚠️ Known Limitations & Possible Failure Modes
+
+Pause operates strictly within standard Windows user-mode boundaries (`asInvoker`, 100% offline):
+- **Non-CDP Browser Fallback Timing:** When browsers run without `--remote-debugging-port`, Pause reads only the single most recent local session file (`Sessions/Session_*` or Firefox `recovery.jsonlz4`). Tabs not yet flushed to disk, profiles without *"Continue where you left off"*, or sandboxed Store/MSIX Firefox paths may yield empty tab lists; Incognito/Private windows are excluded by design.
+- **Chromium Split Tabs & Tab Groups:** Re-launching windows via `--new-window` preserves window grouping and exact tab order, whereas internal browser split-tab panes, tab groups, and non-CDP playback timestamps cannot be recreated via CLI flags.
+- **Elevated (Administrator) Apps & UIPI:** Because Pause runs un-elevated, Windows UIPI can block inspecting command lines or moving/positioning windows owned by elevated processes.
+- **Shutdown Capture Window (`WM_QUERYENDSESSION`):** Windows enforces a short shutdown grace period; abrupt power loss or forced instant shutdowns fall back to your latest dirty-checked auto-checkpoint.
+- **Unsaved Application Buffers & UWP Apps:** Pause restores window positions, desktops, and supported file/URI launches, not unsaved in-memory edits or complex multi-pane internal UWP states.
+
+---
+
+## 📄 Privacy, Terms & License
+
+- **License:** [GNU General Public License v3.0 only (`GPL-3.0-only`)](LICENSE) — Copyright © 2026 U1krSh `<dev@scrU1k.com>`
+- **Privacy Policy:** [PRIVACY.md](PRIVACY.md)
+- **Terms of Service:** [TERMS.md](TERMS.md)
+- **Third-Party Notices (Fredoka Font `OFL-1.1` & Crates):** [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
