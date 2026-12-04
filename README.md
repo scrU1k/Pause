@@ -1,98 +1,141 @@
-# ⏸️ Pause — Windows Session Snapshot & State Restore
+# Pause — Windows Session Snapshot & Workspace Restore
 
-A lightweight, zero-dependency Windows desktop state snapshot and restore utility built in Rust with a clean, minimal GUI dashboard.
-
-Pause captures your running applications, window positions, states (maximized, normal, minimized), multi-monitor layouts, and **Windows 11 virtual desktop assignments** (`IVirtualDesktopManager` COM), saving them into timestamped session snapshots before restart, shutdown, or on demand.
+Pause is a lightweight, 100% offline Windows desktop session snapshot and restore utility built in Rust. It captures your running applications, window positions, multi-monitor layouts, Windows 11 virtual desktop assignments, open workspace/file targets, and non-private browser tabs—allowing you to reboot or shut down without losing your working layout.
 
 ---
 
-## ⚡ Key Highlights
+## Purpose
 
-- **Modern Minimal GUI Dashboard**: Built with `egui`/`eframe`, opening instantly with tabs for Snapshots, Live Desktop inspection, Settings, and Privacy disclosures.
-- **Ultra-low footprint**: Standalone single executable, zero external runtimes or framework bloat.
-- **100% Offline & Private**: Zero external internet access or telemetry. All communications are strictly local.
-- **Virtual Desktops**: Captures which windows belong to which Windows 11 Task View virtual desktop and restores their assignments.
-- **Auto-Capture on Shutdown / Restart**: Listens for `WM_QUERYENDSESSION` to automatically take a snapshot right before Windows shuts down.
-- **Failsafe Restore Guard**: Tracks `RestoreStatus` (including `RestoreInProgress` crash sentinels) and verifies restored windows.
-- **Configurable Retention**: Stores 10 snapshots by default (configurable from 3 to 20), automatically rotating out older sessions.
-- **Browser Tab Support (CDP)**: Chromium-based browsers (Brave, Chrome, Edge) can capture full tab lists and YouTube video timestamps via loopback Chrome DevTools Protocol (`127.0.0.1`).
+Windows reboots, updates, and long uptimes force you to rebuild complex multi-desktop workflows from scratch: reopening VS Code repositories, editors, terminals, and browser windows spread across multiple Windows 11 Task View desktops.
+
+Pause solves this without heavy runtimes, background cloud sync, or brittle VM hibernation:
+- Take a lightweight JSON snapshot (typically 3–40 KB on disk) manually, via global hotkey, from the system tray, or automatically right before Windows shuts down or restarts.
+- Restore your exact workspace in one click—relaunching applications, restoring minimized/maximized/normal placements (scaled proportionally if monitor layouts change), reopening browser tabs, and placing windows back onto their respective virtual desktops.
 
 ---
 
-## 🚀 Quick Start
+## Key Capabilities
 
-### 1. Run the GUI Dashboard (Default)
+- **Standalone Native GUI & Tray Daemon**: Built with `eframe`/`egui` (`pause.exe`), running natively without spawning a background terminal window and minimizing cleanly to the Windows system tray.
+- **Windows 11 Virtual Desktop Awareness**: Queries `IVirtualDesktopManager` COM to map each window to its Task View virtual desktop and moves restored windows back via `MoveWindowToDesktop`.
+- **Smart Window Filtering**: Automatically skips Windows OS background hosts and suspended UWP shells (`TextInputHost`, `ApplicationFrameHost` when unassigned, `CoreWindow`, desktop/taskbar shells) so snapshots stay focused on real user applications.
+- **App & Document Context**: Inspects process command lines and working directories via Win32 PEB reads to reopen VS Code workspaces/remote URIs and supported file-based editors (Notepad, Word/Office, Blender, Photoshop, Affinity, etc.).
+- **Dual-Mode Browser Tab Capture (Non-Private Only)**:
+  - **CDP Mode**: When Chrome, Brave, or Microsoft Edge runs with `--remote-debugging-port`, Pause queries `127.0.0.1` / `[::1]` to capture exact open windows, tab URLs, order, pinned/active state, and YouTube playback timestamps (`t` parameter).
+  - **Local Session-File Fallback**: Without CDP, Pause performs a read-only pass over the browser's most recent on-disk session recovery file (Chromium SNSS `Sessions/Session_*` or Firefox `recovery.jsonlz4` / `recovery.baklz4`).
+- **Selective Restore & Conflict Handling**: Pick specific windows or individual browser tabs to restore, rename or pin favorite workspaces, and choose how to handle already-running applications (`Ask`, `Skip Running`, `Focus Existing`, or `Launch Duplicates`).
+- **Shutdown Hook, Hotkey & Crash Recovery**:
+  - Auto-captures on Windows shutdown/restart (`WM_QUERYENDSESSION`).
+  - Optional opt-in capture on sleep/hibernate (disabled by default to keep sleep instant).
+  - Periodic dirty-checked auto-checkpoints and a local crash sentinel (`runtime_state.json`) + restore guard (`RestoreInProgress`) to detect interrupted restarts or restores.
+- **Configurable Retention & Rotation**: Keeps `3–20` unpinned snapshots (`10` by default) while preserving pinned snapshots indefinitely.
 
-Simply run:
+---
+
+## How It Works
+
+1. **Enumeration & Filtering**: Pause enumerates interactive top-level windows via `EnumDesktopWindows`, reads placement (`Normal`, `Minimized`, `Maximized`) and monitor topology, filters out OS shell/background surfaces and user-excluded executables (`excluded_exes`), and resolves virtual desktop GUIDs via `IVirtualDesktopManager`.
+2. **Process & Browser Enrichment**: Using read-only `NtQueryInformationProcess` PEB inspection, Pause extracts launch arguments and working directories for standard-user processes. Browsers are enriched via loopback DevTools HTTP/WebSocket or read-only local session recovery files.
+3. **Redaction & Atomic Persistence**: Sensitive query tokens/passwords and sensitive CLI flags are masked with `[REDACTED]` (when `redact_secrets` is enabled), then written atomically via temp-file + `sync_all` + rename into `%APPDATA%\Pause\sessions\`.
+4. **Verified Restore**: On restore, Pause creates/maps virtual desktops as needed, launches selected apps and `--new-window` browser sessions, polls for window handles, scales coordinates across monitor DPI/bounds if needed, and assigns each window to its target virtual desktop.
+
+---
+
+## Quick Start
+
+### Build from Source
+
+Requires the Rust toolchain (`x86_64-pc-windows-msvc`):
+
 ```powershell
-.\target\release\pause.exe
+cargo build --release
 ```
-Or double-click `pause.exe` from File Explorer. This launches the interactive dashboard:
-- **📸 Snapshots Tab**: View snapshot history cards, delete old profiles, inspect window geometry & virtual desktop mapping, and restore with one click.
-- **🪟 Live Desktops Tab**: Inspect currently active windows and their virtual desktop IDs in real-time.
-- **⚙️ Settings Tab**: Adjust snapshot retention (3–20), toggle shutdown/restart auto-capture, or enable sleep/hibernate capture.
-- **🛡️ Privacy Tab**: Verified offline and privacy assurances.
 
-### 2. CLI Commands
+The standalone binary is built at `target\release\pause.exe`.
 
-Pause also maintains a full-featured CLI interface:
+### GUI Dashboard (Default)
+
+Launch `target\release\pause.exe` directly from File Explorer or a terminal:
+- **Snapshots**: Click any snapshot card to inspect its windows and tabs, rename/pin it, or restore all/selected items.
+- **Live Desktops**: View currently open windows grouped by Windows 11 virtual desktop in real time.
+- **Settings**: Configure retention (`3–20`), auto-checkpoint interval, shutdown/sleep triggers, startup launch, global hotkey (`Ctrl+Alt+Shift+P` default), conflict policy, secret redaction, app exclusions, and optional fixed CDP ports.
+- **Privacy & Legal**: Built-in viewer for Pause's offline architecture, Privacy Policy, Terms of Service, Known Limitations, and GPLv3 / font licenses.
+
+### CLI Commands
+
 ```powershell
-# Take a manual snapshot of your current desktop state:
+# Launch the interactive GUI dashboard (default)
+.\pause.exe
+
+# Capture a manual snapshot immediately
 .\pause.exe snapshot
 
-# List all saved snapshot profiles:
+# List all saved snapshot profiles
 .\pause.exe list
 
-# Restore the most recent snapshot:
+# Restore the latest snapshot (with optional conflict policy: skip | focus | relaunch)
 .\pause.exe restore latest
+.\pause.exe restore latest --conflict=skip
 
-# Restore a specific session snapshot:
-.\pause.exe restore "C:\Users\<User>\AppData\Roaming\Pause\sessions\2026-11-24_20-10-12_manual.json"
+# Restore a specific snapshot JSON file
+.\pause.exe restore "C:\Users\<User>\AppData\Roaming\Pause\sessions\2026-12-04_15-30-00_manual.json"
 
-# Run in background system tray mode only:
+# Run in the background system tray only
 .\pause.exe tray
 
-# View CLI options:
+# Show CLI usage
 .\pause.exe help
 ```
 
----
+### Optional Browser Setup for Live CDP Tab Capture
 
-## 🌐 Browser Tab Capture (Optional Setup)
+For exact live tab capture and YouTube timestamps, launch your Chromium browser with loopback remote debugging enabled:
 
-For browser tabs and YouTube playback timestamps to be captured via CDP:
-1. Launch your browser with the debugging flag:
-   ```cmd
-   brave.exe --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1
-   ```
-2. Or modify your desktop/taskbar shortcut target to append `--remote-debugging-port=9222`.
+```cmd
+brave.exe --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1
+```
 
-*Note: Incognito tabs cannot be captured by design for privacy and Chromium security boundaries.*
+Or append `--remote-debugging-port=9222` to your browser shortcut target. Without this flag, Pause automatically falls back to read-only local browser session files.
 
 ---
 
-## 📁 Storage Locations
+## Local Storage Locations
 
-- **Config**: `%APPDATA%\Pause\config.toml`
+All application data is stored locally under `%APPDATA%\Pause\`:
+
+- **Configuration**: `%APPDATA%\Pause\config.toml`
 - **Session Snapshots**: `%APPDATA%\Pause\sessions\YYYY-MM-DD_HH-MM-SS_<trigger>.json`
-- **Logs & Crash Recovery**: `%APPDATA%\Pause\logs\pause.log.<date>` and `%APPDATA%\Pause\runtime_state.json`
+- **Logs & Crash Sentinel**: `%APPDATA%\Pause\logs\pause.log.<date>` and `%APPDATA%\Pause\runtime_state.json`
 
 ---
 
-## ⚠️ Known Limitations & Possible Failure Modes
+## Known Limitations & Possible Failure Modes
 
 Pause operates strictly within standard Windows user-mode boundaries (`asInvoker`, 100% offline):
-- **Non-CDP Browser Fallback Timing:** When browsers run without `--remote-debugging-port`, Pause reads only the single most recent local session file (`Sessions/Session_*` or Firefox `recovery.jsonlz4`). Tabs not yet flushed to disk, profiles without *"Continue where you left off"*, or sandboxed Store/MSIX Firefox paths may yield empty tab lists; Incognito/Private windows are excluded by design.
-- **Chromium Split Tabs & Tab Groups:** Re-launching windows via `--new-window` preserves window grouping and exact tab order, whereas internal browser split-tab panes, tab groups, and non-CDP playback timestamps cannot be recreated via CLI flags.
-- **Elevated (Administrator) Apps & UIPI:** Because Pause runs un-elevated, Windows UIPI can block inspecting command lines or moving/positioning windows owned by elevated processes.
-- **Shutdown Capture Window (`WM_QUERYENDSESSION`):** Windows enforces a short shutdown grace period; abrupt power loss or forced instant shutdowns fall back to your latest dirty-checked auto-checkpoint.
-- **Unsaved Application Buffers & UWP Apps:** Pause restores window positions, desktops, and supported file/URI launches, not unsaved in-memory edits or complex multi-pane internal UWP states.
+
+- **Non-CDP Browser Fallback Timing**: Without `--remote-debugging-port`, Pause reads only the single newest on-disk browser session recovery file (`Sessions/Session_*` or Firefox `recovery.jsonlz4`). Tabs not yet flushed to disk, profiles without *"Continue where you left off"*, or sandboxed Store/MSIX Firefox profile paths may yield incomplete or empty tab lists.
+- **Chromium Split Tabs & Tab Groups**: Restoring browsers via `--new-window` preserves separate windows and tab order, whereas internal browser split-tab panes, tab groups, and non-CDP playback timestamps cannot be reproduced through launch flags.
+- **Elevated (Administrator) Apps & UIPI**: Because Pause runs un-elevated (`asInvoker`), Windows User Interface Privilege Isolation (UIPI) blocks inspecting command lines or moving/repositioning windows owned by Run-as-Administrator processes.
+- **Shutdown Grace Window (`WM_QUERYENDSESSION`)**: Windows grants applications a short grace period during shutdown or restart. Forced restarts or sudden power loss can interrupt capture, in which case Pause falls back to the latest auto-checkpoint.
+- **Unsaved Buffers, UWP Apps & Complex State**: Pause restores launched programs, placements, virtual desktops, and supported file/URI targets—it does **not** save or restore unsaved in-memory edits (such as unsaved documents, CAD/image layers, or form inputs) or complex internal UWP panes. Always save open work before restarting.
+- **Incognito / Private Windows**: Excluded strictly by design and cannot be captured.
 
 ---
 
-## 📄 Privacy, Terms & License
+## Privacy & Security
 
-- **License:** [GNU General Public License v3.0 only (`GPL-3.0-only`)](LICENSE) — Copyright © 2026 U1krSh `<dev@scrU1k.com>`
-- **Privacy Policy:** [PRIVACY.md](PRIVACY.md)
-- **Terms of Service:** [TERMS.md](TERMS.md)
-- **Third-Party Notices (Fredoka Font `OFL-1.1` & Crates):** [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+Pause is designed from the ground up as an **offline-only local utility**:
+- **Zero external network access**: No telemetry, analytics, update checks, cloud sync, or outbound sockets.
+- **Windows manifest isolation**: `build.rs` embeds an application manifest declaring zero `internetClient` or `internetClientServer` capabilities.
+- **Loopback-only browser queries**: Optional browser CDP calls strictly validate and target `127.0.0.1` / `[::1]`.
+- **Automatic secret redaction & exclusions**: Common sensitive URL parameters (`token`, `auth`, `key`, `secret`, `password`, `jwt`, etc.) and sensitive CLI flags are redacted as `[REDACTED]` before disk writes (`redact_secrets`), and sensitive apps can be skipped via `excluded_exes`.
+
+Read the full policy in [PRIVACY.md](PRIVACY.md).
+
+---
+
+## Terms of Service & License
+
+- **License**: GNU General Public License v3.0 only ([`GPL-3.0-only`](LICENSE)) — Copyright (c) 2026 U1krSh `<dev@scrU1k.com>`.
+- **Warranty Disclaimer (`AS IS`)**: In accordance with Sections 15 and 16 of GPLv3, Pause is provided **"AS IS"** without warranty of any kind, including data recovery guarantees. Read the full terms in [TERMS.md](TERMS.md).
+- **Third-Party & Font Notices**: Bundled Fredoka fonts (`OFL-1.1`) and statically linked Rust crates are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
