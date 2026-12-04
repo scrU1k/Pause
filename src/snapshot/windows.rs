@@ -277,16 +277,11 @@ pub(crate) fn is_background_os_window(
     }
 
     let unassigned_desktop = desktop_id == "unknown" || desktop_id.starts_with("00000000");
-    if has_vd_mgr
+    has_vd_mgr
         && unassigned_desktop
         && (class_name == "ApplicationFrameWindow"
             || exe_name == "applicationframehost.exe"
             || exe_name == "phoneexperiencehost.exe")
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Get the full exe path for a PID without leaking the process handle.
